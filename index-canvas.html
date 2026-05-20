@@ -1,0 +1,2366 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>冰機監控 Canvas 動態儀表板</title>
+  <script src="./scada-data.js"></script>
+  <script src="./motor-rating.js"></script>
+  <script src="./equipment-data.js"></script>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #dceff0;
+      --ink: #285466;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: auto;
+      background: #6F3381;
+      font-family: "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", system-ui, sans-serif;
+    }
+
+    canvas {
+      display: block;
+      width: 3000px;
+      height: 2300px;
+      margin: 24px auto 96px;
+      background: #6F3381;
+      cursor: default;
+    }
+
+    .tooltip {
+      position: fixed;
+      z-index: 20;
+      min-width: 180px;
+      max-width: 280px;
+      padding: 10px 12px;
+      border: 1px solid rgba(58, 111, 124, .46);
+      background: rgba(231, 246, 246, .96);
+      color: #234b59;
+      box-shadow: 0 12px 30px rgba(45, 91, 105, .18);
+      font: 12px/1.55 "Microsoft JhengHei", "PingFang TC", sans-serif;
+      pointer-events: none;
+      opacity: 0;
+      transform: translate(10px, 10px);
+      transition: opacity .08s ease;
+      white-space: pre-line;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="dashboard"></canvas>
+  <div id="tooltip" class="tooltip"></div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      // 這個 Canvas 版儀表板只讀取 scada-data.js，不在瀏覽器端改寫原始 CSV。
+      // 所有即時畫面、趨勢圖、P&ID 與 KPI 都由同一筆時間序列紀錄推導，避免數字彼此不同步。
+      const source = window.CHILLER_SCADA_DATA;
+      const canvas = document.getElementById("dashboard");
+      const tip = document.getElementById("tooltip");
+      const ctx = canvas.getContext("2d");
+
+      if (!source || !source.day || !source.day.time) {
+        document.body.innerHTML = "<div style='padding:24px;font-family:sans-serif;color:#285466'>找不到 scada-data.js 或資料格式不完整，請確認資料接入檔存在。</div>";
+        return;
+      }
+
+      const day = source.day;
+      const meta = source.meta || {};
+      const comparison = source.comparison || {};
+      const equipment = window.CHILLER_EQUIPMENT_DATA || { byTime: {} };
+      const motorRating = window.CHILLER_MOTOR_RATING || {
+        voltageV: 380,
+        ratedHz: 60,
+        ratedKw: 7.5,
+        medianPowerFactor: 0.86,
+        fans: {}
+      };
+      const keys = {
+        load: "load",
+        chillerKw: "chillerKw",
+        fanKw: "fanKw",
+        totalKw: "totalKw",
+        ecwt: "ecwt",
+        lcwt: "lcwt",
+        kwrt: "kwrt",
+        cop: "cop",
+        fanCount: "fanCount",
+        aiFanCount: "aiFanCount",
+        aiFanHz: "aiFanHz",
+        condPsig: "condPsig",
+        evapPsig: "evapPsig",
+        goldenEcwt: "goldenEcwt"
+      };
+      const LOGICAL_WIDTH = 3000;
+      const LOGICAL_HEIGHT = 2300;
+      const FONT_SCALE = 1;
+
+      const palette = {
+        paper: "#efe6f5",
+        paper2: "#f8f1fb",
+        panel: "rgba(247, 239, 250, .86)",
+        panelStrong: "rgba(236, 222, 244, .94)",
+        ink: "#2f315f",
+        inkSoft: "#596184",
+        line: "rgba(102, 50, 124, .34)",
+        tiffany: "#B28FCE",
+        ice: "#D7C5EC",
+        blue: "#6E75A4",
+        sage: "#88B1A6",
+        sageDark: "#587E78",
+        gray: "#7a7290",
+        gray2: "#b5a9c6",
+        warm: "#C77CA7",
+        amber: "#D8A35E",
+        alert: "#D84E70",
+        ok: "#46B377",
+        standby: "#8A86A5",
+        pipeHot: "#D98093",
+        pipeCold: "#6877C8",
+        borderDashboard: "#B28FCE",
+        borderFlow: "#D7B5FF",
+        borderLeft: "#C77CA7",
+        borderAi: "#8A6BBE",
+        coral: "#FF6B8A",
+        amber2: "#FFB86C"
+      };
+
+      const motors = ["M1", "M2", "M3", "M4", "M5"];
+      const initialIdx = findInitialIndex();
+      const initialMotorHz = selectedMotorIsActive("M3", initialIdx) ? valueAt(keys.aiFanHz, initialIdx, 52) : 0;
+      const initialSpec = fanSpecById("M3");
+      const initialMotorKw = motorKwAtHz("M3", initialMotorHz);
+
+      const state = {
+        idx: initialIdx,
+        playing: true,
+        speedMs: 820,
+        lastStep: 0,
+        flow: 0,
+        hover: null,
+        mouse: { x: -999, y: -999 },
+        dragging: null,
+        motorMenuOpen: false,
+        selectedMotor: "M3",
+        loadSetpointRt: Math.round(valueAt(keys.load, initialIdx, source.snapshot?.loadRt || 300) / 5) * 5,
+        approachSetpointC: Math.round(clamp(
+          valueAt(keys.ecwt, initialIdx, source.snapshot?.cdwIn || 29) -
+          valueAt("outdoorWb", initialIdx, source.snapshot?.outdoorWb || 25.5),
+          2.5,
+          9
+        ) * 10) / 10,
+        loadOffset: 0,
+        approachOffset: 0,
+        motorOverrides: {},
+        hitRegions: [],
+        bgPixels: []
+      };
+
+      const sliders = [
+        { key: "loadOffset", label: "現場負載修正", unit: "%", min: -15, max: 20, step: 1 },
+        { key: "approachOffset", label: "水塔趨近溫度修正", unit: "°C", min: -2, max: 4, step: .1 },
+        { key: "motorHz", label: "選取馬達頻率", unit: "Hz", min: 0, max: motorRating.ratedHz || 60, step: .5 },
+        { key: "motorCurrent", label: "選取馬達電流", unit: "A", min: 0, max: Math.ceil(ratedCurrentA(initialSpec) * 12) / 10, step: .1 }
+      ];
+
+      // 右側面板的所有可調項目集中在這裡覆寫，避免早期草稿的欄位名稱或亂碼標籤殘留到畫面。
+      sliders.splice(0, sliders.length,
+        { key: "loadSetpointRt", label: "現場負載資料", unit: "RT", min: 120, max: 520, step: 5 },
+        { key: "loadOffset", label: "現場負載修正", unit: "%", min: -15, max: 20, step: 1 },
+        { key: "approachSetpointC", label: "水塔趨近溫度資料", unit: "°C", min: 2.5, max: 9, step: .1 },
+        { key: "approachOffset", label: "水塔趨近溫度修正", unit: "°C", min: -2, max: 4, step: .1 },
+        { key: "motorHz", label: "選取馬達頻率", unit: "Hz", min: 0, max: motorRating.ratedHz || 60, step: .5 },
+        { key: "motorCurrent", label: "選取馬達電流", unit: "A", min: 0, max: Math.ceil(ratedCurrentA(initialSpec) * 12) / 10, step: .1 }
+      );
+
+      sliders.splice(0, sliders.length,
+        { key: "loadSetpointRt", label: "冷凍負載設定", unit: "RT", min: 120, max: 520, step: 5 },
+        { key: "loadOffset", label: "負載偏移", unit: "%", min: -15, max: 20, step: 1 },
+        { key: "approachSetpointC", label: "冷卻水 Approach 設定", unit: "°C", min: 2.5, max: 9, step: .1 },
+        { key: "approachOffset", label: "Approach 偏移", unit: "°C", min: -2, max: 4, step: .1 },
+        { key: "motorHz", label: "選取馬達頻率", unit: "Hz", min: 0, max: motorRating.ratedHz || 60, step: .5 },
+        { key: "motorCurrent", label: "選取馬達電流", unit: "A", min: 0, max: Math.ceil(ratedCurrentA(initialSpec) * 14) / 10, step: .1 }
+      );
+
+      resize();
+      window.addEventListener("resize", resize);
+      canvas.addEventListener("mousemove", onMouseMove);
+      canvas.addEventListener("mouseleave", () => {
+        state.hover = null;
+        state.mouse = { x: -999, y: -999 };
+        tip.style.opacity = 0;
+      });
+      canvas.addEventListener("mousedown", onMouseDown);
+      window.addEventListener("mouseup", () => state.dragging = null);
+      canvas.addEventListener("click", onClick);
+      requestAnimationFrame(loop);
+
+      function findInitialIndex() {
+        const preferred = day.time.indexOf("08:30");
+        if (preferred >= 0) return preferred;
+        const current = String((meta.current || source.snapshot?.time || "")).slice(11, 16);
+        const found = day.time.indexOf(current);
+        return found >= 0 ? found : Math.floor(day.time.length * .6);
+      }
+
+      function valueAt(key, idx, fallback = 0) {
+        const arr = day[key];
+        if (!arr || !arr.length) return fallback;
+        const v = arr[((idx % arr.length) + arr.length) % arr.length];
+        return Number.isFinite(Number(v)) ? Number(v) : fallback;
+      }
+
+      function fanSpecById(id) {
+        const spec = motorRating.fans?.[id] || {};
+        return {
+          label: spec.label || id,
+          ratedKw: Number(spec.ratedKw || motorRating.ratedKw || 7.5),
+          ratedHz: Number(spec.ratedHz || motorRating.ratedHz || 60),
+          voltageV: Number(spec.voltageV || motorRating.voltageV || 380),
+          medianPowerFactor: Number(spec.medianPowerFactor || motorRating.medianPowerFactor || 0.86),
+          maxObservedHz: Number(spec.maxObservedHz || motorRating.maxObservedHz || 53.7),
+          maxObservedKw: Number(spec.maxObservedKw || motorRating.maxObservedKw || 5.38),
+          maxObservedCurrentA: Number(spec.maxObservedCurrentA || 9.37)
+        };
+      }
+
+      function selectedMotorIsActive(id, idx = state?.idx ?? initialIdx) {
+        const fanCount = Math.round(valueAt(keys.fanCount, idx, 0));
+        const order = motors.indexOf(id);
+        return order >= 0 && order < fanCount;
+      }
+
+      function motorKwAtHz(id, hz) {
+        const safeHz = clamp(Number(hz) || 0, 0, 60);
+        if (safeHz >= 40) return motorThresholds(safeHz).healthyKw;
+        return motorThresholds(40).healthyKw * Math.pow(safeHz / 40, 3);
+      }
+
+      function ratedCurrentA(spec) {
+        return currentFromMotorKw(spec.ratedKw, spec);
+      }
+
+      function currentFromMotorKw(kw, spec) {
+        if (!kw || kw <= 0) return 0;
+        return (kw * 1000) / (Math.sqrt(3) * spec.voltageV * Math.max(0.01, spec.medianPowerFactor));
+      }
+
+      function electricalKwFromCurrent(currentA, spec) {
+        if (!currentA || currentA <= 0) return 0;
+        return Math.sqrt(3) * spec.voltageV * currentA * spec.medianPowerFactor / 1000;
+      }
+
+      function motorThresholds(hz) {
+        const table = [
+          { hz: 40, healthyMinA: 4.8, healthyMaxA: 5.5, healthyKw: 1.59, brokenA: 3.8, brokenKw: 0.4, highA: 7.5, highKw: 2.5 },
+          { hz: 50, healthyMinA: 7.5, healthyMaxA: 8.5, healthyKw: 3.11, brokenA: 4.5, brokenKw: 0.6, highA: 10.5, highKw: 4.2 },
+          { hz: 60, healthyMinA: 10.5, healthyMaxA: 11.5, healthyKw: 5.38, brokenA: 5.5, brokenKw: 0.8, highA: 13.5, highKw: 6.2 }
+        ];
+        const safeHz = clamp(Number(hz) || 0, 0, 60);
+        if (safeHz <= 40) return table[0];
+        if (safeHz >= 60) return table[2];
+        const a = safeHz <= 50 ? table[0] : table[1];
+        const b = safeHz <= 50 ? table[1] : table[2];
+        const t = (safeHz - a.hz) / (b.hz - a.hz);
+        const out = { hz: safeHz };
+        Object.keys(a).forEach(k => {
+          if (k !== "hz") out[k] = lerp(a[k], b[k], t);
+        });
+        return out;
+      }
+
+      function diagnoseMotor(hz, currentA, kw, active) {
+        if (!active || hz < 5) {
+          return {
+            state: "off",
+            severity: "standby",
+            stopRecommended: false,
+            label: "停機待命",
+            notice: "選取風扇未投入運轉。",
+            thresholds: motorThresholds(Math.max(40, hz || 40))
+          };
+        }
+        const th = motorThresholds(hz);
+        const broken = currentA < th.brokenA || kw < th.brokenKw;
+        const degraded = currentA > th.highA || kw > th.highKw;
+        const edgeLow = currentA < th.healthyMinA * .95 || kw < th.healthyKw * .85;
+        const edgeHigh = currentA > th.highA * .90 || kw > th.highKw * .90;
+        if (broken) {
+          return {
+            state: "broken_belt",
+            severity: "alarm",
+            stopRecommended: true,
+            label: "皮帶斷裂空載",
+            notice: "AI 判定馬達空載無有效散熱，立即停機並啟動備援風扇。",
+            thresholds: th
+          };
+        }
+        if (degraded) {
+          return {
+            state: "efficiency_loss",
+            severity: "alarm",
+            stopRecommended: true,
+            label: "效率降低劣化",
+            notice: "AI 判定馬達耗能偏高，建議預測性停機檢修並啟動備援風扇。",
+            thresholds: th
+          };
+        }
+        if (edgeLow || edgeHigh) {
+          return {
+            state: edgeLow ? "belt_risk" : "degradation_risk",
+            severity: "warning",
+            stopRecommended: true,
+            label: edgeLow ? "皮帶打滑預警" : "效率劣化預警",
+            notice: "AI 預測已接近故障邊緣，採預測性停機避免空載耗電與效率惡化。",
+            thresholds: th
+          };
+        }
+        return {
+          state: "healthy",
+          severity: "ok",
+          stopRecommended: false,
+          label: "健康",
+          notice: "馬達電流與功率位於健康區間。",
+          thresholds: th
+        };
+      }
+
+      function nominalCurrentAtHz(hz) {
+        const th = motorThresholds(hz);
+        return (th.healthyMinA + th.healthyMaxA) / 2;
+      }
+
+      function equipmentAt(time) {
+        return equipment.byTime?.[time] || {};
+      }
+
+      function clamp(v, min, max) {
+        return Math.min(max, Math.max(min, v));
+      }
+
+      function lerp(a, b, t) {
+        return a + (b - a) * t;
+      }
+
+      function fmt(v, digits = 1) {
+        if (!Number.isFinite(v)) return "--";
+        return Number(v).toFixed(digits);
+      }
+
+      function resize() {
+        const dpr = Math.max(1, Math.min(2.5, window.devicePixelRatio || 1));
+        canvas.width = Math.floor(LOGICAL_WIDTH * dpr);
+        canvas.height = Math.floor(LOGICAL_HEIGHT * dpr);
+        canvas.style.width = `${LOGICAL_WIDTH}px`;
+        canvas.style.height = `${LOGICAL_HEIGHT}px`;
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        buildBackgroundPixels(LOGICAL_WIDTH, LOGICAL_HEIGHT);
+      }
+
+      function buildBackgroundPixels(w, h) {
+        // 背景點描使用固定種子產生，讓畫面有印象派顆粒感但不會每一幀閃爍。
+        let seed = 142857;
+        const rnd = () => {
+          seed = (seed * 16807) % 2147483647;
+          return (seed - 1) / 2147483646;
+        };
+        const colors = ["#6F3381", "#77428D", "#66327C", "#B28FCE", "#8A6BBE", "#8881C3", "#6E75A4", "#C77CA7"];
+        const count = Math.floor((w * h) / 1150);
+        state.bgPixels = Array.from({ length: count }, () => ({
+          x: rnd() * w,
+          y: rnd() * h,
+          s: 1.4 + rnd() * 7,
+          a: .08 + rnd() * .28,
+          c: colors[Math.floor(rnd() * colors.length)]
+        }));
+      }
+
+      function loop(ts) {
+        if (state.playing && ts - state.lastStep > state.speedMs) {
+          state.idx = (state.idx + 1) % day.time.length;
+          state.lastStep = ts;
+        }
+        state.flow = (state.flow + .09) % 120;
+        draw();
+        requestAnimationFrame(loop);
+      }
+
+      function deriveRecord(idx = state.idx) {
+        // 依照現場調整量重新推導相關數值：負載會影響冰機耗電，趨近溫度會影響 ECWT 與冷凝壓力，風扇頻率依立方律影響風扇耗電。
+        const rawLoad = valueAt(keys.load, idx, source.snapshot?.loadRt || 300);
+        const baseLoad = idx === state.idx ? state.loadSetpointRt : rawLoad;
+        const loadFactor = clamp(1 + state.loadOffset / 100, .72, 1.28);
+        const loadRt = Math.max(1, baseLoad * loadFactor);
+        const loadPct = clamp(loadRt / 500 * 100, 0, 118);
+
+        const outdoorWb = valueAt("outdoorWb", idx, source.snapshot?.outdoorWb || 25.5);
+        const rawEcwt = valueAt(keys.ecwt, idx, source.snapshot?.cdwIn || 29);
+        const baseEcwt = idx === state.idx ? outdoorWb + state.approachSetpointC : rawEcwt;
+        const ecwt = clamp(baseEcwt + state.approachOffset, 20, 36);
+        const lcwt = valueAt(keys.lcwt, idx, source.snapshot?.cdwOut || 33) + state.approachOffset * .75;
+        const fanCount = clamp(Math.round(valueAt(keys.fanCount, idx, 4)), 1, 5);
+        const aiFanCount = clamp(Math.round(valueAt(keys.aiFanCount, idx, fanCount)), 1, 5);
+        const baseHz = valueAt(keys.aiFanHz, idx, 52);
+        const spec = fanSpecById(state.selectedMotor);
+        const selectedIndex = motors.indexOf(state.selectedMotor);
+        const selectedBaseActive = selectedIndex >= 0 && selectedIndex < fanCount;
+        const selectedBaseHz = selectedBaseActive ? baseHz : 0;
+        const override = state.motorOverrides[state.selectedMotor] || {};
+        const selectedForcedActive = selectedBaseActive || !!override.manualHz || !!override.manualCurrent;
+        const hz = clamp(override.manualHz ? override.hz : selectedBaseHz, 0, spec.ratedHz);
+
+        const baseChillerKw = valueAt(keys.chillerKw, idx, source.snapshot?.chillerKw || 190);
+        const baseFanKw = valueAt(keys.fanKw, idx, source.snapshot?.fanKw || 18);
+        const baseTotalKw = valueAt(keys.totalKw, idx, source.snapshot?.totalKw || 280);
+        const basePumpKw = Math.max(48, baseTotalKw - baseChillerKw - baseFanKw);
+
+        const tempLift = ecwt - baseEcwt;
+        const baseSelectedMotorKw = selectedBaseActive ? motorKwAtHz(state.selectedMotor, baseHz) : 0;
+        const idealMotorKw = motorKwAtHz(state.selectedMotor, hz);
+        const autoCurrent = nominalCurrentAtHz(hz);
+        const motorCurrent = override.manualCurrent ? override.current : autoCurrent;
+        const observedMotorKw = override.manualCurrent
+          ? electricalKwFromCurrent(motorCurrent, spec)
+          : idealMotorKw;
+        const diagnosis = diagnoseMotor(hz, motorCurrent, observedMotorKw, selectedForcedActive);
+        const stopSelected = selectedBaseActive && diagnosis.stopRecommended;
+        const spareMotor = stopSelected ? motors.find((m, i) => i >= fanCount && m !== state.selectedMotor) : null;
+        const compensationAvailable = !!spareMotor;
+        const compensationHz = compensationAvailable ? clamp(baseHz + (diagnosis.severity === "alarm" ? 4 : 2), 30, spec.ratedHz) : 0;
+        const replacementKw = compensationAvailable ? motorKwAtHz(spareMotor, compensationHz) : 0;
+        const unavailableFanCount = stopSelected ? 1 : 0;
+        const activeFanCount = clamp(fanCount - unavailableFanCount + (compensationAvailable ? 1 : 0), 0, 5);
+        const uncoveredFanLoss = Math.max(0, fanCount - activeFanCount);
+        const transitionPenalty = stopSelected && compensationAvailable ? .006 : 0;
+        const coolingPenalty = uncoveredFanLoss * .055 + transitionPenalty;
+        const degradedPenalty = diagnosis.state === "efficiency_loss" && !stopSelected ? .018 : 0;
+        const chillerKw = Math.max(80, baseChillerKw * (1 + (loadFactor - 1) * .82 + tempLift * .024 + coolingPenalty + degradedPenalty));
+        const motorKw = stopSelected ? 0 : observedMotorKw;
+        const otherFanKw = Math.max(0, baseFanKw - baseSelectedMotorKw);
+        const fanKw = Math.max(0, otherFanKw + motorKw + replacementKw);
+        const pumpKw = basePumpKw * (1 + (loadFactor - 1) * .18);
+        const totalKw = chillerKw + fanKw + pumpKw;
+        const kwrt = totalKw / loadRt;
+        const cop = (loadRt * 3.517) / Math.max(1, totalKw);
+
+        const noAiCoolingLossFans = ["broken_belt", "belt_risk"].includes(diagnosis.state) ? unavailableFanCount : 0;
+        const noAiDegradedPenalty = ["efficiency_loss", "degradation_risk"].includes(diagnosis.state) ? .018 : 0;
+        const noAiChillerKw = Math.max(80, baseChillerKw * (1 + (loadFactor - 1) * .82 + tempLift * .024 + noAiCoolingLossFans * .055 + noAiDegradedPenalty));
+        const noAiFanKw = Math.max(0, otherFanKw + observedMotorKw);
+        const noAiTotalKw = noAiChillerKw + noAiFanKw + pumpKw;
+        const aiAvoidedKw = Math.max(0, noAiTotalKw - totalKw);
+        const faultSavingPct = noAiTotalKw > 0 ? aiAvoidedKw / noAiTotalKw * 100 : 0;
+
+        const condPsig = valueAt(keys.condPsig, idx, source.snapshot?.condPsig || 150) + tempLift * 4.6 + state.loadOffset * .12 + uncoveredFanLoss * 8 + transitionPenalty * 25;
+        const evapPsig = valueAt(keys.evapPsig, idx, source.snapshot?.evapPsig || 38) + state.loadOffset * .035;
+        const chwOut = 7 + clamp((loadPct - 75) / 80, -.45, .95);
+        const chwIn = chwOut + 4.8 + clamp(loadPct / 100, .2, 1.3);
+        const goldenEcwt = clamp(valueAt(keys.goldenEcwt, idx, source.snapshot?.goldenEcwt || 28), 22, 34);
+        const approach = clamp(ecwt - outdoorWb, 2.5, 8.8);
+        const pf = motorKw > 0 && motorCurrent > 0
+          ? clamp((motorKw * 1000) / (Math.sqrt(3) * spec.voltageV * Math.max(0.1, motorCurrent)), .35, .99)
+          : 0;
+        const motorFault = diagnosis.severity === "alarm";
+        const predictiveWarning = diagnosis.severity === "warning";
+        const pressureAlarm = condPsig >= 180 || evapPsig <= 32;
+        const alarm = pressureAlarm || motorFault || predictiveWarning;
+        const equip = equipmentAt(day.time[idx]);
+        const aiAction = diagnosis.stopRecommended
+          ? compensationAvailable
+            ? `AI 停止 ${state.selectedMotor}，啟動 ${spareMotor} 補償至 ${fmt(compensationHz, 1)} Hz`
+            : `AI 停止 ${state.selectedMotor}，無備援風扇時限制冰機負載`
+          : "AI 維持目前黃金操作區";
+        const alertMessage = pressureAlarm
+          ? "即時通知：冷凝/蒸發壓力超出安全包絡，請檢查水側與冷媒側。"
+          : diagnosis.severity === "alarm"
+            ? `即時通知：${state.selectedMotor} ${diagnosis.label}，${aiAction}。`
+            : diagnosis.severity === "warning"
+              ? `AI 預測性檢修：${state.selectedMotor} ${diagnosis.label}，${aiAction}。`
+              : "即時通知：目前無警報，系統維持黃金操作區。";
+
+        return {
+          idx,
+          time: day.time[idx],
+          date: `2025/05/20 ${day.time[idx]}`,
+          equipment: equip,
+          outdoorDb: Number(equip.outdoorDb ?? valueAt("outdoorDb", idx, source.snapshot?.outdoorDb || 31)),
+          outdoorRh: Number(equip.outdoorRh ?? source.snapshot?.outdoorRh ?? 70),
+          loadRt,
+          loadPct,
+          ecwt,
+          lcwt,
+          approach,
+          chwOut,
+          chwIn,
+          chillerKw,
+          fanKw,
+          pumpKw,
+          totalKw,
+          kwrt,
+          cop,
+          condPsig,
+          evapPsig,
+          fanCount,
+          activeFanCount,
+          aiFanCount,
+          hz,
+          goldenEcwt,
+          motorKw,
+          observedMotorKw,
+          motorCurrent,
+          motorRatedKw: spec.ratedKw,
+          motorRatedHz: spec.ratedHz,
+          motorRatedCurrent: ratedCurrentA(spec),
+          motorMaxObservedKw: spec.maxObservedKw,
+          motorMaxObservedHz: spec.maxObservedHz,
+          pf,
+          diagnosis,
+          motorDiagnosis: diagnosis,
+          motorFault,
+          predictiveWarning,
+          pressureAlarm,
+          alarm,
+          spareMotor,
+          compensationAvailable,
+          compensationHz,
+          replacementKw,
+          aiAction,
+          alertMessage,
+          noAiTotalKw,
+          aiAvoidedKw,
+          faultSavingPct
+        };
+      }
+
+      function draw() {
+        const w = LOGICAL_WIDTH;
+        const h = LOGICAL_HEIGHT;
+        ctx.clearRect(0, 0, w, h);
+        state.hitRegions = [];
+
+        const rec = deriveRecord();
+        drawBackground(w, h);
+        drawDashboardFrame(w, h);
+        drawTopBarV3(36, 24, w - 72, 104, rec);
+
+        const gap = 30;
+        const content = { x: 56, y: 158, w: w - 112, h: h - 216 };
+        const leftW = 620;
+        const rightW = 650;
+        const centerW = Math.max(610, content.w - leftW - rightW - gap * 2);
+        const pidH = 910;
+
+        const left = { x: content.x, y: content.y, w: leftW, h: content.h };
+        const center = { x: left.x + left.w + gap, y: content.y, w: centerW, h: content.h };
+        const right = { x: center.x + center.w + gap, y: content.y, w: content.x + content.w - (center.x + center.w + gap), h: content.h };
+        const pid = { x: center.x, y: center.y, w: center.w, h: pidH };
+        const lowerY = pid.y + pid.h + gap;
+        const lowerH = content.y + content.h - lowerY;
+        const chartH = Math.max(520, Math.min(650, lowerH * .54));
+        const aiH = Math.max(420, lowerH - chartH - gap);
+
+        drawEquipmentPanelV3(left, rec);
+        drawPidPanelV3(pid, rec);
+        drawRightPanelV3(right, rec);
+
+        const trend1 = { x: center.x, y: lowerY, w: Math.max(620, center.w * .48), h: chartH };
+        const golden = { x: trend1.x + trend1.w + gap, y: lowerY, w: center.w - trend1.w - gap, h: chartH };
+        drawTrendChart(trend1, "系統總耗電趨勢", [
+          { key: "totalKw", label: "總耗電", color: palette.tiffany, unit: "kW", digits: 1 },
+          { key: "chillerKw", label: "冰機", color: palette.sageDark, unit: "kW", digits: 1 },
+          { key: "fanKw", label: "風扇", color: palette.blue, unit: "kW", digits: 1 }
+        ], "時間", "耗電 kW", rec);
+        drawGoldenCurve(golden, rec);
+
+        const ai = { x: center.x, y: lowerY + chartH + gap, w: center.w, h: aiH };
+        drawAiPanelV2(ai, rec);
+      }
+
+      function drawBackground(w, h) {
+        const grd = ctx.createLinearGradient(0, 0, w, h);
+        grd.addColorStop(0, "#6F3381");
+        grd.addColorStop(.22, "#77428D");
+        grd.addColorStop(.52, "#B28FCE");
+        grd.addColorStop(.78, "#8881C3");
+        grd.addColorStop(1, "#6E75A4");
+        ctx.fillStyle = grd;
+        ctx.fillRect(0, 0, w, h);
+
+        // 類似使用者參考圖的水岸光感，以低彩度像素塊表現，不使用原專案深色科技風。
+        for (const p of state.bgPixels) {
+          ctx.globalAlpha = p.a;
+          ctx.fillStyle = p.c;
+          ctx.fillRect(Math.round(p.x), Math.round(p.y), Math.round(p.s), Math.round(p.s));
+        }
+        ctx.globalAlpha = 1;
+
+        ctx.fillStyle = "rgba(255,255,255,.20)";
+        for (let i = 0; i < 16; i++) {
+          const x = (i * 127 + 33) % Math.max(1, w);
+          const y = 86 + ((i * 41) % 180);
+          pixelCloud(x, y, 120 + i * 6, 34 + (i % 4) * 8);
+        }
+      }
+
+      function pixelCloud(x, y, w, h) {
+        for (let i = 0; i < 28; i++) {
+          const px = x + (i * 23) % w;
+          const py = y + (i * 17) % h;
+          const s = 8 + (i % 5) * 4;
+          ctx.fillRect(px, py, s, s);
+        }
+      }
+
+      function roundedRect(x, y, w, h, r) {
+        const rr = Math.min(r, w / 2, h / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + rr, y);
+        ctx.arcTo(x + w, y, x + w, y + h, rr);
+        ctx.arcTo(x + w, y + h, x, y + h, rr);
+        ctx.arcTo(x, y + h, x, y, rr);
+        ctx.arcTo(x, y, x + w, y, rr);
+        ctx.closePath();
+      }
+
+      function panel(x, y, w, h, title) {
+        const style = panelStyle(title);
+        ctx.save();
+        ctx.shadowColor = style.glow;
+        ctx.shadowBlur = style.blur;
+        ctx.shadowOffsetY = 10;
+        roundedRect(x, y, w, h, 8);
+        ctx.fillStyle = palette.panel;
+        ctx.fill();
+        ctx.shadowColor = "transparent";
+        if (style.dash) {
+          ctx.setLineDash([20, 14]);
+          ctx.lineDashOffset = -state.flow;
+        }
+        ctx.strokeStyle = style.color;
+        ctx.lineWidth = style.width;
+        ctx.stroke();
+        ctx.restore();
+
+        // 四角像素框線用來呼應 Claude Design 的 pixel border。
+        ctx.fillStyle = "rgba(55, 107, 120, 0)";
+        const s = 0;
+        [[x, y], [x + w - 18, y], [x, y + h - 18], [x + w - 18, y + h - 18]].forEach(([cx, cy]) => {
+          ctx.fillRect(cx, cy, 18, s);
+          ctx.fillRect(cx, cy, s, 18);
+        });
+
+        if (title) {
+          fitText(title, x + 26, y + 30, w - 52, 15, palette.ink, 850);
+          line(x + 26, y + 44, x + 112, y + 44, "rgba(58,111,124,.35)", 1);
+        }
+      }
+
+      function text(str, x, y, size = 14, color = palette.ink, weight = 400, align = "left") {
+        ctx.fillStyle = color;
+        const scaled = Math.round(size * FONT_SCALE);
+        const finalWeight = Math.max(Number(weight) || 400, 700);
+        ctx.font = `${finalWeight} ${scaled}px "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif`;
+        ctx.textAlign = align;
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(String(str), x, y);
+      }
+
+      function mono(str, x, y, size = 13, color = palette.ink, align = "left") {
+        ctx.fillStyle = color;
+        const scaled = Math.round(size * FONT_SCALE);
+        ctx.font = `800 ${scaled}px "Cascadia Mono", "Consolas", "Microsoft JhengHei", monospace`;
+        ctx.textAlign = align;
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText(String(str), x, y);
+      }
+
+      function fitText(str, x, y, maxWidth, size = 12, color = palette.ink, weight = 800, align = "left") {
+        const value = String(str);
+        let scaled = Math.round(size * FONT_SCALE);
+        const minSize = 12;
+        ctx.fillStyle = color;
+        ctx.textAlign = align;
+        ctx.textBaseline = "alphabetic";
+        do {
+          ctx.font = `${Math.max(Number(weight) || 700, 700)} ${scaled}px "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif`;
+          if (ctx.measureText(value).width <= maxWidth || scaled <= minSize) break;
+          scaled -= 1;
+        } while (scaled > minSize);
+        ctx.fillText(value, x, y);
+      }
+
+      function line(x1, y1, x2, y2, color, width = 1) {
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        ctx.stroke();
+      }
+
+      function panelStyle(title) {
+        const name = String(title || "");
+        const breathe = .55 + Math.sin(Date.now() / 900) * .15;
+        if (name.includes("流程動畫")) {
+          return { color: palette.borderFlow, width: 2.4, dash: true, blur: 22, glow: "rgba(154,247,255,.28)" };
+        }
+        if (name.includes("設備狀態")) {
+          return { color: `rgba(114,214,201,${breathe})`, width: 2.2, dash: false, blur: 18, glow: "rgba(114,214,201,.20)" };
+        }
+        if (name.includes("KPI")) {
+          return { color: `rgba(154,247,255,${breathe})`, width: 2.2, dash: false, blur: 18, glow: "rgba(114,214,201,.18)" };
+        }
+        if (name.includes("最佳節能")) {
+          return { color: palette.borderAi, width: 2.0, dash: true, blur: 18, glow: "rgba(142,167,255,.18)" };
+        }
+        return { color: "rgba(59,199,196,.52)", width: 1.5, dash: false, blur: 14, glow: "rgba(34,82,92,.12)" };
+      }
+
+      function drawDashboardFrame(w, h) {
+        ctx.save();
+        roundedRect(12, 10, w - 24, h - 22, 10);
+        ctx.strokeStyle = "rgba(59,199,196,.72)";
+        ctx.lineWidth = 3;
+        ctx.shadowColor = "rgba(59,199,196,.22)";
+        ctx.shadowBlur = 18;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawTopBarV2(x, y, w, h, rec) {
+        panel(x, y, w, h);
+        const notice = rec.pressureAlarm
+          ? "即時通知：壓力超出安全包絡限制"
+          : rec.motorFault
+            ? `即時通知：${state.selectedMotor} 馬達功率因素偏低`
+            : "即時通知：目前無警報";
+        drawLed(x + 28, y + 39, 10, rec.alarm ? palette.alert : palette.ok, rec.alarm);
+        text("冰機監控 SCADA", x + 54, y + 35, 24, palette.ink, 900);
+        mono(`資料範圍 ${meta.range || "2025/04/01-2025/06/30"}  ·  目前 ${rec.date}`, x + 54, y + 60, 14, palette.inkSoft);
+
+        const playX = x + w - 1090;
+        hit("button", playX, y + 17, 150, 42, { action: "togglePlay" });
+        roundedRect(playX, y + 17, 150, 42, 7);
+        ctx.fillStyle = "rgba(255,255,255,.30)";
+        ctx.fill();
+        ctx.strokeStyle = palette.line;
+        ctx.stroke();
+        text(state.playing ? "暫停動態" : "繼續動態", playX + 34, y + 43, 14, palette.ink, 800);
+
+        const noticeX = x + w - 880;
+        roundedRect(noticeX, y + 17, 390, 42, 7);
+        ctx.fillStyle = rec.alarm ? "rgba(255,107,107,.13)" : "rgba(255,255,255,.24)";
+        ctx.fill();
+        ctx.strokeStyle = rec.alarm ? "rgba(255,107,107,.58)" : "rgba(58,111,124,.24)";
+        ctx.stroke();
+        text(notice, noticeX + 18, y + 44, 14, rec.alarm ? "#a63834" : palette.ink, 800);
+
+        mono(new Date().toLocaleTimeString("zh-TW", { hour12: false }), x + w - 430, y + 50, 15, palette.ink);
+
+        const alertX = x + w - 238;
+        roundedRect(alertX, y + 17, 210, 42, 7);
+        ctx.fillStyle = rec.alarm ? "rgba(217,93,89,.18)" : "rgba(82,179,110,.15)";
+        ctx.fill();
+        ctx.strokeStyle = rec.alarm ? "rgba(217,93,89,.62)" : "rgba(82,179,110,.44)";
+        ctx.stroke();
+        drawLed(alertX + 20, y + 38, 8, rec.alarm ? palette.alert : palette.ok, rec.alarm);
+        text(rec.alarm ? "警報發生" : "系統正常", alertX + 42, y + 43, 15, rec.alarm ? "#a63834" : "#367852", 800);
+      }
+
+      function drawTopBarV3(x, y, w, h, rec) {
+        panel(x, y, w, h);
+        drawLed(x + 30, y + 47, 11, rec.alarm ? palette.alert : palette.ok, rec.alarm);
+        text("500RT 螺旋式冰機 AI 節能 SCADA", x + 60, y + 38, 22, palette.ink, 900);
+        mono(`DATA ${meta.range || "2025/04/01-2025/06/30"}  |  SAMPLE ${rec.date}`, x + 60, y + 68, 12, palette.inkSoft);
+
+        const playX = x + 550;
+        hit("button", playX, y + 22, 150, 48, { action: "togglePlay" });
+        roundedRect(playX, y + 22, 150, 48, 8);
+        ctx.fillStyle = "rgba(255,255,255,.24)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(215,181,255,.42)";
+        ctx.stroke();
+        text(state.playing ? "動畫播放" : "動畫暫停", playX + 75, y + 53, 12, palette.ink, 900, "center");
+
+        const messageX = x + 730;
+        roundedRect(messageX, y + 20, 520, 52, 8);
+        ctx.fillStyle = rec.alarm ? "rgba(216,78,112,.14)" : "rgba(255,255,255,.20)";
+        ctx.fill();
+        ctx.strokeStyle = rec.alarm ? "rgba(216,78,112,.50)" : "rgba(215,181,255,.34)";
+        ctx.stroke();
+        fitText(rec.alertMessage, messageX + 18, y + 53, 488, 11, rec.alarm ? palette.alert : palette.ink, 900);
+
+        const timeX = x + w - 720;
+        roundedRect(timeX, y + 13, 420, 66, 10);
+        const timeGrad = ctx.createLinearGradient(timeX, y + 13, timeX + 420, y + 79);
+        timeGrad.addColorStop(0, "rgba(47,49,95,.25)");
+        timeGrad.addColorStop(.46, "rgba(178,143,206,.28)");
+        timeGrad.addColorStop(1, "rgba(255,255,255,.22)");
+        ctx.fillStyle = timeGrad;
+        ctx.fill();
+        ctx.strokeStyle = "rgba(215,181,255,.66)";
+        ctx.stroke();
+        text("SYSTEM TIME", timeX + 26, y + 36, 10, palette.inkSoft, 900);
+        mono(new Date().toLocaleTimeString("zh-TW", { hour12: false }), timeX + 220, y + 68, 23, palette.ink, "center");
+
+        const noticeX = x + w - 270;
+        roundedRect(noticeX, y + 20, 240, 52, 8);
+        ctx.fillStyle = rec.alarm ? "rgba(216,78,112,.18)" : "rgba(82,179,110,.15)";
+        ctx.fill();
+        ctx.strokeStyle = rec.alarm ? "rgba(216,78,112,.70)" : "rgba(82,179,110,.44)";
+        ctx.stroke();
+        drawLed(noticeX + 24, y + 47, 8, rec.alarm ? palette.alert : palette.ok, rec.alarm);
+        text(rec.motorFault ? "故障停機" : rec.predictiveWarning ? "預測檢修" : rec.pressureAlarm ? "壓力警報" : "系統正常", noticeX + 48, y + 43, 12, rec.alarm ? palette.alert : "#367852", 900);
+        text(rec.alarm ? "AI 已介入" : "黃金操作", noticeX + 48, y + 66, 10, rec.alarm ? palette.alert : palette.sageDark, 900);
+      }
+
+      function drawTopBar(x, y, w, h, rec) {
+        panel(x, y, w, h);
+        const ledColor = rec.alarm ? palette.alert : palette.ok;
+        drawLed(x + 24, y + 32, 9, ledColor, rec.alarm);
+        text("冰機監控 SCADA", x + 44, y + 29, 20, palette.ink, 800);
+        mono(`資料範圍 ${meta.range || "2025/04/01-2025/06/30"}  ·  目前 ${rec.date}`, x + 44, y + 52, 12, palette.inkSoft);
+        mono(new Date().toLocaleTimeString("zh-TW", { hour12: false }), x + w - 360, y + 52, 13, palette.ink);
+
+        const alertX = x + w - 178;
+        roundedRect(alertX, y + 16, 150, 34, 6);
+        ctx.fillStyle = rec.alarm ? "rgba(217,93,89,.18)" : "rgba(82,179,110,.15)";
+        ctx.fill();
+        ctx.strokeStyle = rec.alarm ? "rgba(217,93,89,.62)" : "rgba(82,179,110,.44)";
+        ctx.stroke();
+        drawLed(alertX + 18, y + 33, 7, rec.alarm ? palette.alert : palette.ok, rec.alarm);
+        text(rec.alarm ? "警報發生" : "系統正常", alertX + 34, y + 38, 13, rec.alarm ? "#a63834" : "#367852", 700);
+
+        const playX = x + w - 535;
+        hit("button", playX, y + 16, 132, 34, { action: "togglePlay" });
+        roundedRect(playX, y + 16, 132, 34, 6);
+        ctx.fillStyle = "rgba(255,255,255,.28)";
+        ctx.fill();
+        ctx.strokeStyle = palette.line;
+        ctx.stroke();
+        text(state.playing ? "暫停動態" : "播放動態", playX + 20, y + 38, 13, palette.ink, 700);
+      }
+
+      function drawEquipmentPanel(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "設備狀態欄");
+        const x = r.x + 18;
+        let y = r.y + 62;
+        const c1 = rec.equipment.compressor1 || {};
+        const c2 = rec.equipment.compressor2 || {};
+        const fans = rec.equipment.fans || [];
+
+        statusGroup("現場", [
+          ["負載率", `${fmt(rec.loadPct, 1)} %`, rec.loadPct > 100 ? "warn" : "ok"],
+          ["室外乾球", `${fmt(rec.outdoorDb, 1)} °C`, "ok"],
+          ["室外濕球", `${fmt(valueAt("outdoorWb", rec.idx, source.snapshot?.outdoorWb || 25.5), 1)} °C`, "ok"],
+          ["室外相對濕度", `${fmt(rec.outdoorRh, 1)} %`, "ok"],
+          ["AI 建議 ECWT", `${fmt(rec.goldenEcwt, 1)} °C`, "ok"]
+        ]);
+
+        statusGroup("螺旋式冰機", [
+          ["運行狀態", rec.pressureAlarm ? "壓力警報" : "運轉", rec.pressureAlarm ? "alarm" : "ok"],
+          ["負載", `${fmt(rec.loadPct, 1)} %`, "ok"],
+          ["壓縮機1", `${c1.status || "--"} · ${fmt(c1.kw, 1)} kW · ${fmt(c1.currentA, 0)} A`, c1.status === "運轉" ? "ok" : "standby"],
+          ["壓縮機2", `${c2.status || "--"} · ${fmt(c2.kw, 1)} kW · ${fmt(c2.currentA, 0)} A`, c2.status === "運轉" ? "ok" : "standby"],
+          ["冷凝壓力", `${fmt(rec.condPsig, 1)} psig`, rec.condPsig >= 180 ? "alarm" : "ok"],
+          ["蒸發壓力", `${fmt(rec.evapPsig, 1)} psig`, rec.evapPsig <= 32 ? "alarm" : "ok"],
+          ["冰水進/出", `${fmt(rec.chwIn, 1)} / ${fmt(rec.chwOut, 1)} °C`, "ok"]
+        ]);
+
+        const towerRows = [
+          ["VFD 頻率", `${fmt(rec.hz, 1)} Hz`, rec.hz > 58.5 ? "warn" : "ok"],
+          ["冷卻水進/出", `${fmt(rec.ecwt, 1)} / ${fmt(rec.lcwt, 1)} °C`, "ok"],
+          ["Approach", `${fmt(rec.approach, 1)} °C`, rec.approach > 6 ? "warn" : "ok"]
+        ];
+        for (let i = 0; i < 5; i++) {
+          const f = fans[i] || {};
+          const id = `M${i + 1}`;
+          const ov = state.motorOverrides[id];
+          const displayHz = id === state.selectedMotor ? rec.hz : ov?.manualHz ? ov.hz : f.hz;
+          const displayCurrent = id === state.selectedMotor ? rec.motorCurrent : ov?.manualCurrent ? ov.current : f.currentA;
+          const displayKw = id === state.selectedMotor ? rec.motorKw : motorKwAtHz(id, displayHz || 0);
+          const displayStatus = (displayHz || 0) > 0 ? "運轉" : "停止";
+          towerRows.push([
+            `風扇${id}`,
+            `${displayStatus} · ${fmt(displayHz, 1)}Hz · ${fmt(displayCurrent, 1)}A · ${fmt(displayKw, 2)}kW`,
+            displayStatus === "運轉" ? "ok" : "standby"
+          ]);
+        }
+        statusGroup("冷卻水塔", towerRows);
+
+        statusGroup("冰水泵 & 冷卻水泵", [
+          ["CHP 流量", `${fmt(rec.loadRt * 2.42, 0)} LPM`, "ok"],
+          ["CWP 流量", `${fmt(rec.loadRt * 2.95, 0)} LPM`, "ok"],
+          ["泵組狀態", "2 運轉 / 1 備援", "ok"]
+        ]);
+
+        if (rec.alarm) {
+          roundedRect(x, r.y + r.h - 76, r.w - 36, 50, 7);
+          ctx.fillStyle = "rgba(217,93,89,.13)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(217,93,89,.42)";
+          ctx.stroke();
+          text("即時通知", x + 14, r.y + r.h - 50, 13, "#a63834", 800);
+          text(rec.pressureAlarm ? "壓力超出安全包絡限制" : `${state.selectedMotor} 馬達功率因素偏低`, x + 14, r.y + r.h - 28, 12, "#a63834", 600);
+        }
+
+        function statusGroup(title, rows) {
+          text(title, x, y, 15, palette.ink, 800);
+          y += 12;
+          for (const [label, value, status] of rows) {
+            y += 24;
+            drawLed(x + 7, y - 4, 5, statusColor(status), status === "alarm");
+            text(label, x + 20, y, 12, palette.inkSoft, 600);
+            text(value, r.x + r.w - 18, y, String(value).length > 24 ? 10 : 12, status === "alarm" ? palette.alert : palette.ink, 700, "right");
+          }
+          y += 20;
+          line(x, y, r.x + r.w - 18, y, "rgba(58,111,124,.18)", 1);
+          y += 18;
+        }
+      }
+
+      function statusColor(status) {
+        if (status === "alarm") return palette.alert;
+        if (status === "warn") return palette.amber;
+        if (status === "standby") return palette.standby;
+        return palette.ok;
+      }
+
+      function drawEquipmentPanelV3(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "即時設備狀態與資料品質");
+        const pad = 24;
+        const x = r.x + pad;
+        let y = r.y + 76;
+        const right = r.x + r.w - pad;
+        const fans = rec.equipment.fans || [];
+        const c1 = rec.equipment.compressor1 || {};
+        const c2 = rec.equipment.compressor2 || {};
+
+        group("環境與負載", [
+          ["冷凍負載", `${fmt(rec.loadRt, 1)} RT / ${fmt(rec.loadPct, 1)} %`, rec.loadPct > 100 ? "warn" : "ok"],
+          ["外氣乾球", `${fmt(rec.outdoorDb, 1)} °C`, "ok"],
+          ["外氣濕球", `${fmt(valueAt("outdoorWb", rec.idx, source.snapshot?.outdoorWb || 25.5), 1)} °C`, "ok"],
+          ["相對濕度", `${fmt(rec.outdoorRh, 1)} %`, "ok"],
+          ["AI 建議 ECWT", `${fmt(rec.goldenEcwt, 1)} °C`, "ok"]
+        ]);
+
+        group("冰機主機", [
+          ["運轉狀態", rec.pressureAlarm ? "壓力警報" : "正常運轉", rec.pressureAlarm ? "alarm" : "ok"],
+          ["負載率", `${fmt(rec.loadPct, 1)} %`, "ok"],
+          ["壓縮機 1", `${c1.status || "運轉"}｜${fmt(c1.loadPct ?? rec.loadPct * .52, 1)}%｜${fmt(c1.kw, 1)}kW`, "ok"],
+          ["壓縮機 2", `${c2.status || "運轉"}｜${fmt(c2.loadPct ?? rec.loadPct * .48, 1)}%｜${fmt(c2.kw, 1)}kW`, "ok"],
+          ["冷凝壓力", `${fmt(rec.condPsig, 1)} psig`, rec.condPsig >= 180 ? "alarm" : "ok"],
+          ["蒸發壓力", `${fmt(rec.evapPsig, 1)} psig`, rec.evapPsig <= 32 ? "alarm" : "ok"],
+          ["冰水回/出水", `${fmt(rec.chwIn, 1)} / ${fmt(rec.chwOut, 1)} °C`, "ok"]
+        ]);
+
+        const towerRows = [
+          ["冷卻水出/回水", `${fmt(rec.ecwt, 1)} / ${fmt(rec.lcwt, 1)} °C`, "ok"],
+          ["Approach", `${fmt(rec.approach, 1)} °C`, rec.approach > 6 ? "warn" : "ok"]
+        ];
+        for (let i = 0; i < 5; i++) {
+          const id = `M${i + 1}`;
+          const f = fans[i] || {};
+          const selectedStop = id === state.selectedMotor && rec.diagnosis.stopRecommended;
+          const spareCover = id === rec.spareMotor;
+          const status = selectedStop ? "alarm" : spareCover ? "warn" : i < rec.fanCount ? "ok" : "standby";
+          const value = selectedStop
+            ? `${rec.diagnosis.label}｜AI 停機`
+            : spareCover
+              ? `備援補償｜${fmt(rec.compensationHz, 1)}Hz｜${fmt(rec.replacementKw, 2)}kW`
+              : `${i < rec.fanCount ? "運轉" : "待命"}｜${fmt(f.hz, 1)}Hz｜${fmt(f.currentA, 1)}A｜${fmt(f.kw, 2)}kW`;
+          towerRows.push([`風扇 ${id}`, value, status]);
+        }
+        group("冷卻水塔", towerRows);
+
+        group("泵浦與能效", [
+          ["冰水流量", `${fmt(rec.loadRt * 2.42, 0)} LPM`, "ok"],
+          ["冷卻水流量", `${fmt(rec.loadRt * 2.95, 0)} LPM`, "ok"],
+          ["系統總耗電", `${fmt(rec.totalKw, 1)} kW`, "ok"],
+          ["AI 避免耗電", `${fmt(rec.aiAvoidedKw, 2)} kW`, rec.aiAvoidedKw > 0 ? "warn" : "ok"]
+        ]);
+
+        function group(title, rows) {
+          text(title, x, y, 15, palette.ink, 900);
+          y += 28;
+          rows.forEach(([label, value, status]) => {
+            y += 39;
+            drawLed(x + 8, y - 5, 5, statusColor(status), status === "alarm");
+            fitText(label, x + 24, y, 150, 10, palette.inkSoft, 850);
+            fitText(value, right, y, Math.max(190, right - x - 185), 9, status === "alarm" ? palette.alert : status === "warn" ? palette.amber : palette.ink, 850, "right");
+          });
+          y += 28;
+          line(x, y, right, y, "rgba(102,50,124,.18)", 1);
+          y += 30;
+        }
+      }
+
+      function drawEquipmentPanelV2(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "設備狀態欄");
+        const x = r.x + 20;
+        let y = r.y + 64;
+        const right = r.x + r.w - 22;
+        const c1 = rec.equipment.compressor1 || {};
+        const c2 = rec.equipment.compressor2 || {};
+        const fans = rec.equipment.fans || [];
+
+        group("現場", [
+          ["負載率", `${fmt(rec.loadPct, 1)} %`, rec.loadPct > 100 ? "warn" : "ok"],
+          ["室外乾球", `${fmt(rec.outdoorDb, 1)} °C`, "ok"],
+          ["室外濕球", `${fmt(valueAt("outdoorWb", rec.idx, source.snapshot?.outdoorWb || 25.5), 1)} °C`, "ok"],
+          ["室外相對濕度", `${fmt(rec.outdoorRh, 1)} %`, "ok"],
+          ["AI 建議 ECWT", `${fmt(rec.goldenEcwt, 1)} °C`, "ok"]
+        ]);
+
+        group("螺旋式冰機", [
+          ["運行狀態", rec.pressureAlarm ? "壓力警報" : "運轉", rec.pressureAlarm ? "alarm" : "ok"],
+          ["負載率", `${fmt(rec.loadPct, 1)} %`, "ok"],
+          ["壓縮機1", `${c1.status || "--"} · ${fmt(c1.loadPct ?? rec.loadPct * .52, 1)}% · ${fmt(c1.kw, 1)}kW · ${fmt(c1.currentA, 0)}A`, c1.status === "運轉" ? "ok" : "standby"],
+          ["壓縮機2", `${c2.status || "--"} · ${fmt(c2.loadPct ?? rec.loadPct * .48, 1)}% · ${fmt(c2.kw, 1)}kW · ${fmt(c2.currentA, 0)}A`, c2.status === "運轉" ? "ok" : "standby"],
+          ["冷凝壓力", `${fmt(rec.condPsig, 1)} psig`, rec.condPsig >= 180 ? "alarm" : "ok"],
+          ["蒸發壓力", `${fmt(rec.evapPsig, 1)} psig`, rec.evapPsig <= 32 ? "alarm" : "ok"],
+          ["冰水進/出", `${fmt(rec.chwIn, 1)} / ${fmt(rec.chwOut, 1)} °C`, "ok"]
+        ]);
+
+        const towerRows = [
+          ["冷卻水進/出", `${fmt(rec.ecwt, 1)} / ${fmt(rec.lcwt, 1)} °C`, "ok"],
+          ["Approach", `${fmt(rec.approach, 1)} °C`, rec.approach > 6 ? "warn" : "ok"]
+        ];
+        for (let i = 0; i < 5; i++) {
+          const f = fans[i] || {};
+          towerRows.push([
+            `風扇M${i + 1}`,
+            `${f.status || "停止"} · ${fmt(f.hz, 1)}Hz · ${fmt(f.currentA, 1)}A · ${fmt(f.kw, 2)}kW`,
+            f.status === "運轉" ? "ok" : "standby"
+          ]);
+        }
+        group("冷卻水塔", towerRows);
+
+        group("冰水泵 & 冷卻水泵", [
+          ["CHP 流量", `${fmt(rec.loadRt * 2.42, 0)} LPM`, "ok"],
+          ["CWP 流量", `${fmt(rec.loadRt * 2.95, 0)} LPM`, "ok"]
+        ]);
+
+        function group(title, rows) {
+          text(title, x, y, 16, palette.ink, 850);
+          y += 24;
+          for (const [label, value, status] of rows) {
+            y += 38;
+            drawLed(x + 8, y - 4, 5, statusColor(status), status === "alarm");
+            fitText(label, x + 22, y, 145, 10, palette.inkSoft, 800);
+            fitText(value, right, y, Math.max(160, right - x - 178), String(value).length > 34 ? 9 : 10, status === "alarm" ? palette.alert : palette.ink, 850, "right");
+          }
+          y += 26;
+          line(x, y, right, y, "rgba(58,111,124,.18)", 1);
+          y += 28;
+        }
+      }
+
+      function drawLed(x, y, r, color, blink = false) {
+        ctx.save();
+        ctx.globalAlpha = blink ? .72 + .28 * Math.sin(Date.now() / 130) : 1;
+        const g = ctx.createRadialGradient(x - r * .35, y - r * .45, 1, x, y, r * 2.2);
+        g.addColorStop(0, "#ffffff");
+        g.addColorStop(.18, color);
+        g.addColorStop(1, "rgba(0,0,0,.18)");
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(40,84,102,.36)";
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawPidPanel(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "500RT螺旋式冰機系統流程動畫");
+        const x = r.x + 18;
+        const y = r.y + 54;
+        const w = r.w - 36;
+        const h = r.h - 78;
+        const sx = w / 780;
+        const sy = h / 390;
+        const px = v => x + v * sx;
+        const py = v => y + v * sy;
+
+        // 冷卻水循環：高溫水由冰機冷凝器出水到冷卻水塔，低溫水由水塔回到冰機。
+        drawPipe([[px(390), py(132)], [px(228), py(132)], [px(228), py(74)], [px(84), py(74)]], palette.pipeHot, true);
+        drawPipe([[px(84), py(252)], [px(226), py(252)], [px(226), py(210)], [px(390), py(210)]], palette.pipeHot, true);
+
+        // 冰水循環：低溫供水由冰機送往外氣空調箱，高溫回水再回到冰機蒸發器。
+        drawPipe([[px(520), py(132)], [px(654), py(132)], [px(654), py(94)], [px(736), py(94)]], palette.pipeCold, true);
+        drawPipe([[px(736), py(270)], [px(654), py(270)], [px(654), py(210)], [px(520), py(210)]], palette.pipeCold, true);
+
+        drawCoolingTowerBank(px(42), py(104), 154 * sx, 142 * sy, rec);
+        drawChiller(px(390), py(134), 130 * sx, 92 * sy, "冰水主機MCU-01", true, rec.pressureAlarm);
+        drawSinglePump(px(242), py(219), 88 * sx, 42 * sy, "冷卻水泵CWP-01", true);
+        drawSinglePump(px(548), py(104), 88 * sx, 42 * sy, "冰水泵CHP-01", true);
+        drawAirBox(px(706), py(110), 58 * sx, 148 * sy);
+
+        tempTag(px(240), py(104), `${fmt(rec.lcwt, 1)} °C 高溫出冰機`, palette.pipeHot);
+        tempTag(px(238), py(266), `${fmt(rec.ecwt, 1)} °C 低溫進冰機`, palette.pipeHot);
+        tempTag(px(565), py(74), `${fmt(rec.chwOut, 1)} °C 低溫供冰水`, palette.pipeCold);
+        tempTag(px(565), py(282), `${fmt(rec.chwIn, 1)} °C 高溫回冰水`, palette.pipeCold);
+        tempTag(px(258), py(292), `${fmt(rec.loadRt * 2.95, 0)} LPM`, palette.sageDark);
+        tempTag(px(560), py(160), `${fmt(rec.loadRt * 2.42, 0)} LPM`, palette.sageDark);
+
+        text("冷卻水循環系統", px(130), py(48), 18, palette.ink, 800, "center");
+        text("冰水循環系統", px(650), py(48), 18, palette.ink, 800, "center");
+      }
+
+      function drawPidPanelV2(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "500RT螺旋式冰機系統流程動畫");
+        const x = r.x + 28;
+        const y = r.y + 62;
+        const w = r.w - 56;
+        const h = r.h - 96;
+        const sx = w / 940;
+        const sy = h / 500;
+        const px = v => x + v * sx;
+        const py = v => y + v * sy;
+
+        text("冷卻水循環系統", px(175), py(42), 19, palette.ink, 900, "center");
+        text("冰水循環系統", px(735), py(42), 19, palette.ink, 900, "center");
+
+        // 冷卻水：高溫由冰機出水到冷卻水塔，低溫由冷卻水塔回到冰機。
+        drawPipe([[px(420), py(210)], [px(310), py(210)], [px(310), py(130)], [px(235), py(130)]], palette.pipeHot, true);
+        drawPipe([[px(235), py(392)], [px(330), py(392)], [px(330), py(320)], [px(420), py(320)]], palette.pipeHot, true);
+
+        // 冰水：低溫供水由冰機出水到外氣空調箱，高溫回水由負載側回到冰機。
+        drawPipe([[px(590), py(210)], [px(715), py(210)], [px(715), py(165)], [px(830), py(165)]], palette.pipeCold, true);
+        drawPipe([[px(830), py(375)], [px(715), py(375)], [px(715), py(320)], [px(590), py(320)]], palette.pipeCold, true);
+
+        drawCoolingTowerBank(px(60), py(160), 210 * sx, 220 * sy, rec);
+        drawSinglePump(px(320), py(348), 108 * sx, 58 * sy, "冷卻水泵 CWP-01", true);
+        drawChiller(px(420), py(220), 170 * sx, 105 * sy, "冰水主機 MCU-01", true, rec.pressureAlarm);
+        drawSinglePump(px(650), py(135), 110 * sx, 58 * sy, "冰水泵 CHP-01", true);
+        drawAirBox(px(838), py(185), 82 * sx, 190 * sy);
+
+        tempTag(px(286), py(176), `冷卻水出水 ${fmt(rec.lcwt, 1)} °C`, palette.pipeHot);
+        tempTag(px(260), py(418), `冷卻水回水 ${fmt(rec.ecwt, 1)} °C`, palette.pipeHot);
+        tempTag(px(638), py(118), `冰水出水 ${fmt(rec.chwOut, 1)} °C`, palette.pipeCold);
+        tempTag(px(640), py(394), `冰水回水 ${fmt(rec.chwIn, 1)} °C`, palette.pipeCold);
+        tempTag(px(320), py(422), `${fmt(rec.loadRt * 2.95, 0)} LPM`, palette.sageDark);
+        tempTag(px(660), py(205), `${fmt(rec.loadRt * 2.42, 0)} LPM`, palette.sageDark);
+      }
+
+      function drawPidPanelV3(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "500RT 螺旋式冰機系統流程動畫");
+        const x = r.x + 34;
+        const y = r.y + 78;
+        const w = r.w - 68;
+        const h = r.h - 118;
+        const sx = w / 1000;
+        const sy = h / 720;
+        const px = v => x + v * sx;
+        const py = v => y + v * sy;
+
+        text("冷卻水循環系統", px(185), py(44), 18, palette.ink, 900, "center");
+        text("冰水循環系統", px(760), py(44), 18, palette.ink, 900, "center");
+
+        drawPipe([[px(430), py(250)], [px(340), py(250)], [px(340), py(135)], [px(302), py(135)]], palette.pipeHot, true);
+        drawPipe([[px(302), py(560)], [px(355), py(560)], [px(355), py(615)], [px(538), py(615)], [px(538), py(442)], [px(430), py(442)]], palette.pipeHot, true);
+        drawPipe([[px(650), py(268)], [px(705), py(268)], [px(705), py(190)], [px(865), py(190)], [px(865), py(325)]], palette.pipeCold, true);
+        drawPipe([[px(865), py(575)], [px(705), py(575)], [px(705), py(442)], [px(650), py(442)]], palette.pipeCold, true);
+
+        drawRealisticCoolingTower(px(54), py(160), 260 * sx, 420 * sy, rec);
+        drawRealisticPump(px(370), py(575), 170 * sx, 86 * sy, "冷卻水泵 CWP-01", true, palette.pipeHot);
+        drawRealisticChiller(px(430), py(305), 220 * sx, 152 * sy, "500RT 螺旋式冰機 MCU-01", true, rec.pressureAlarm);
+        drawRealisticPump(px(705), py(150), 170 * sx, 86 * sy, "冰水泵 CHP-01", true, palette.pipeCold);
+        drawRealisticAhu(px(850), py(335), 118 * sx, 248 * sy);
+
+        tempTag(px(318), py(100), `冷卻水回水 ${fmt(rec.lcwt, 1)} °C`, palette.pipeHot);
+        tempTag(px(300), py(630), `冷卻水出水 ${fmt(rec.ecwt, 1)} °C`, palette.pipeHot);
+        tempTag(px(690), py(78), `冰水出水 ${fmt(rec.chwOut, 1)} °C`, palette.pipeCold);
+        tempTag(px(680), py(594), `冰水回水 ${fmt(rec.chwIn, 1)} °C`, palette.pipeCold);
+        tempTag(px(562), py(652), `${fmt(rec.loadRt * 2.95, 0)} LPM`, palette.sageDark);
+        tempTag(px(735), py(240), `${fmt(rec.loadRt * 2.42, 0)} LPM`, palette.sageDark);
+
+        const actionY = py(672);
+        roundedRect(px(42), actionY, 906 * sx, 42 * sy, 8);
+        ctx.fillStyle = rec.alarm ? "rgba(216,78,112,.14)" : "rgba(255,255,255,.24)";
+        ctx.fill();
+        ctx.strokeStyle = rec.alarm ? "rgba(216,78,112,.45)" : "rgba(215,181,255,.35)";
+        ctx.stroke();
+        text(rec.aiAction, px(60), actionY + 27 * sy, 11, rec.alarm ? palette.alert : palette.ink, 900);
+        text(`AI 避免耗電 ${fmt(rec.aiAvoidedKw, 2)} kW｜故障情境節能 ${fmt(rec.faultSavingPct, 2)} %`, px(940), actionY + 27 * sy, 10, palette.sageDark, 900, "right");
+      }
+
+      function drawRealisticCoolingTower(x, y, w, h, rec) {
+        const grd = ctx.createLinearGradient(x, y, x + w, y + h);
+        grd.addColorStop(0, "rgba(210,235,229,.92)");
+        grd.addColorStop(.45, "rgba(125,177,165,.78)");
+        grd.addColorStop(1, "rgba(69,111,111,.68)");
+        roundedRect(x, y, w, h, 12);
+        ctx.fillStyle = grd;
+        ctx.fill();
+        ctx.strokeStyle = "rgba(47,49,95,.40)";
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        text("冷卻水塔 CTR-01", x + 12, y - 14, 12, palette.ink, 900);
+
+        const cell = (w - 30) / 5;
+        for (let i = 0; i < 5; i++) {
+          const id = motors[i];
+          const cx = x + 15 + i * cell;
+          const running = (i < rec.fanCount && !(id === state.selectedMotor && rec.diagnosis.stopRecommended)) || id === rec.spareMotor;
+          const selected = id === state.selectedMotor;
+          roundedRect(cx + 3, y + 34, cell - 8, h - 76, 8);
+          const fanGrad = ctx.createLinearGradient(cx, y, cx, y + h);
+          fanGrad.addColorStop(0, running ? "rgba(112,196,132,.88)" : "rgba(190,190,205,.45)");
+          fanGrad.addColorStop(1, selected && rec.alarm ? "rgba(216,78,112,.72)" : running ? "rgba(76,139,108,.78)" : "rgba(130,132,150,.35)");
+          ctx.fillStyle = fanGrad;
+          ctx.fill();
+          ctx.strokeStyle = selected ? "rgba(255,255,255,.75)" : "rgba(47,49,95,.28)";
+          ctx.lineWidth = selected ? 2.2 : 1;
+          ctx.stroke();
+
+          for (let blade = 0; blade < 5; blade++) {
+            ctx.save();
+            ctx.translate(cx + cell / 2, y + h / 2 - 8);
+            ctx.rotate(blade * Math.PI * 2 / 5 + (running ? state.flow / 16 : 0));
+            const br = Math.min(cell, h) * .26;
+            ctx.fillStyle = running ? "rgba(35,72,82,.62)" : "rgba(75,78,98,.38)";
+            ctx.beginPath();
+            ctx.ellipse(0, -br / 2, 4, br, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+          drawLed(cx + cell / 2, y + 20, 5, selected && rec.alarm ? palette.alert : running ? palette.ok : palette.standby, selected && rec.alarm);
+          mono(id, cx + cell / 2, y + h - 18, 9, palette.ink, "center");
+        }
+      }
+
+      function drawRealisticChiller(x, y, w, h, label, running, alarm) {
+        const shell = ctx.createLinearGradient(x, y, x + w, y + h);
+        shell.addColorStop(0, alarm ? "rgba(248,174,186,.95)" : "rgba(210,247,244,.95)");
+        shell.addColorStop(.52, alarm ? "rgba(216,78,112,.45)" : "rgba(127,216,212,.78)");
+        shell.addColorStop(1, "rgba(68,111,132,.52)");
+        roundedRect(x, y + h * .14, w, h * .72, 18);
+        ctx.fillStyle = shell;
+        ctx.fill();
+        ctx.strokeStyle = alarm ? "rgba(216,78,112,.70)" : "rgba(47,49,95,.42)";
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.fillStyle = "rgba(255,255,255,.38)";
+        ctx.fillRect(x + 22, y + h * .28, w * .48, h * .36);
+        ctx.fillStyle = "rgba(47,49,95,.48)";
+        for (let i = 0; i < 6; i++) ctx.fillRect(x + 30 + i * 14, y + h * .31, 7, h * .31);
+        roundedRect(x + w * .62, y + h * .06, w * .18, h * .30, 8);
+        ctx.fillStyle = "rgba(82,93,124,.52)";
+        ctx.fill();
+        roundedRect(x + w * .76, y + h * .04, w * .12, h * .34, 8);
+        ctx.fillStyle = "rgba(255,255,255,.55)";
+        ctx.fill();
+        drawLed(x + w - 24, y + h * .25, 7, alarm ? palette.alert : running ? palette.ok : palette.standby, alarm);
+        text(label, x + w / 2, y + h + 26, 10, palette.ink, 900, "center");
+      }
+
+      function drawRealisticPump(x, y, w, h, label, active, color) {
+        text(label, x + w / 2, y - 13, 10, palette.ink, 900, "center");
+        roundedRect(x + w * .15, y + h * .15, w * .58, h * .70, 10);
+        const body = ctx.createLinearGradient(x, y, x + w, y + h);
+        body.addColorStop(0, active ? "rgba(111,200,128,.95)" : "rgba(170,170,185,.6)");
+        body.addColorStop(1, active ? "rgba(57,139,104,.76)" : "rgba(130,130,145,.45)");
+        ctx.fillStyle = body;
+        ctx.fill();
+        ctx.strokeStyle = "rgba(47,49,95,.35)";
+        ctx.stroke();
+        ctx.fillStyle = "rgba(255,255,255,.34)";
+        ctx.fillRect(x + w * .26, y + h * .34, w * .28, h * .30);
+        ctx.fillStyle = color;
+        ctx.globalAlpha = .60;
+        ctx.fillRect(x + w * .70, y + h * .40, w * .20, h * .20);
+        ctx.globalAlpha = 1;
+        drawLed(x + w * .84, y + h * .50, 6, active ? palette.ok : palette.standby);
+      }
+
+      function drawRealisticAhu(x, y, w, h) {
+        roundedRect(x, y, w, h, 8);
+        ctx.fillStyle = "rgba(255,255,255,.70)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(47,49,95,.42)";
+        ctx.stroke();
+        text("外氣", x + w / 2, y + 64, 11, palette.ink, 900, "center");
+        text("空調箱", x + w / 2, y + 95, 11, palette.ink, 900, "center");
+        for (let i = 0; i < 4; i++) line(x + 18, y + 132 + i * 20, x + w - 18, y + 132 + i * 20, "rgba(47,49,95,.35)", 2);
+      }
+
+      function drawPipe(points, color, warm) {
+        ctx.save();
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 9;
+        ctx.globalAlpha = .42;
+        path(points);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 3.2;
+        path(points);
+        ctx.stroke();
+
+        // 管路流向以小三角形沿著管線移動，讓畫面像真正在監控設備運轉。
+        for (let s = 0; s < 8; s++) {
+          const t = ((state.flow + s * 42) % 240) / 240;
+          const p = pointAlong(points, warm ? t : 1 - t);
+          if (p) arrow(p.x, p.y, p.a, color);
+        }
+        ctx.restore();
+      }
+
+      function path(points) {
+        ctx.beginPath();
+        ctx.moveTo(points[0][0], points[0][1]);
+        for (let i = 1; i < points.length; i++) ctx.lineTo(points[i][0], points[i][1]);
+      }
+
+      function pointAlong(points, ratio) {
+        let total = 0;
+        for (let i = 1; i < points.length; i++) total += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+        let target = total * ratio;
+        for (let i = 1; i < points.length; i++) {
+          const [x1, y1] = points[i - 1];
+          const [x2, y2] = points[i];
+          const seg = Math.hypot(x2 - x1, y2 - y1);
+          if (target <= seg) {
+            const t = target / seg;
+            return { x: lerp(x1, x2, t), y: lerp(y1, y2, t), a: Math.atan2(y2 - y1, x2 - x1) };
+          }
+          target -= seg;
+        }
+        return null;
+      }
+
+      function arrow(x, y, a, color) {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(a);
+        ctx.fillStyle = color;
+        ctx.globalAlpha = .82;
+        ctx.beginPath();
+        ctx.moveTo(8, 0);
+        ctx.lineTo(-6, -5);
+        ctx.lineTo(-3, 0);
+        ctx.lineTo(-6, 5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawCoolingTowerBank(x, y, w, h, rec) {
+        roundedRect(x, y, w, h, 6);
+        ctx.fillStyle = "rgba(183, 226, 221, .70)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(46, 91, 105, .36)";
+        ctx.stroke();
+        text("冷卻水塔CTR-01", x + 10, y - 8, 12, palette.ink, 800);
+        const cell = (w - 20) / 5;
+        for (let i = 0; i < 5; i++) {
+          const cx = x + 10 + i * cell;
+          roundedRect(cx + 3, y + 16, cell - 8, h - 30, 5);
+          ctx.fillStyle = i < rec.fanCount ? "rgba(140,174,152,.78)" : "rgba(142,156,161,.25)";
+          if (state.selectedMotor === motors[i] && rec.motorFault) ctx.fillStyle = "rgba(217,93,89,.60)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(40,84,102,.28)";
+          ctx.stroke();
+          for (let blade = 0; blade < 4; blade++) {
+            ctx.save();
+            ctx.translate(cx + cell / 2, y + h / 2);
+            ctx.rotate(blade * Math.PI / 2 + state.flow / 18);
+            line(0, 0, 0, -Math.min(cell, h) * .22, "rgba(40,84,102,.55)", 2);
+            ctx.restore();
+          }
+          mono(motors[i], cx + cell / 2, y + h - 10, 11, palette.ink, "center");
+        }
+      }
+
+      function drawChiller(x, y, w, h, label, running, alarm) {
+        roundedRect(x, y, w, h, 8);
+        ctx.fillStyle = alarm ? "rgba(217,93,89,.24)" : running ? "rgba(127,216,212,.58)" : "rgba(143,156,161,.25)";
+        ctx.fill();
+        ctx.strokeStyle = alarm ? "rgba(217,93,89,.62)" : "rgba(46,91,105,.35)";
+        ctx.stroke();
+        ctx.fillStyle = "rgba(255,255,255,.34)";
+        ctx.fillRect(x + 14, y + 20, w - 42, h - 34);
+        ctx.fillStyle = "rgba(40,84,102,.55)";
+        for (let i = 0; i < 5; i++) ctx.fillRect(x + 22 + i * 15, y + 27, 8, h - 46);
+        drawLed(x + w - 22, y + 20, 6, alarm ? palette.alert : running ? palette.ok : palette.standby, alarm);
+        mono(label, x + w / 2, y + h - 14, String(label).length > 9 ? 11 : 13, palette.ink, "center");
+      }
+
+      function drawPumpGroup(x, y, w, h, title, labels, activeCount) {
+        text(title, x, y - 10, 12, palette.ink, 700);
+        const rowH = h / labels.length;
+        labels.forEach((label, i) => {
+          const py = y + i * rowH;
+          const active = i < activeCount;
+          text(label, x + 4, py + rowH / 2 + 5, 11, palette.inkSoft, 700);
+          roundedRect(x + 58, py + 10, 42, rowH - 18, 4);
+          ctx.fillStyle = active ? "rgba(82,179,110,.72)" : "rgba(77,89,189,.70)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(40,84,102,.32)";
+          ctx.stroke();
+          drawLed(x + 114, py + rowH / 2, 5, active ? palette.ok : "#5560c9");
+        });
+      }
+
+      function drawSinglePump(x, y, w, h, label, active) {
+        text(label, x + w / 2, y - 8, 12, palette.ink, 700, "center");
+        roundedRect(x, y, w, h, 7);
+        ctx.fillStyle = active ? "rgba(82,179,110,.72)" : "rgba(142,156,161,.30)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(40,84,102,.32)";
+        ctx.stroke();
+        ctx.fillStyle = "rgba(255,255,255,.35)";
+        ctx.fillRect(x + w * .18, y + h * .25, w * .48, h * .50);
+        drawLed(x + w - 12, y + h / 2, 5, active ? palette.ok : palette.standby);
+      }
+
+      function drawAirBox(x, y, w, h) {
+        roundedRect(x, y, w, h, 4);
+        ctx.fillStyle = "rgba(255,255,255,.70)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(40,84,102,.42)";
+        ctx.stroke();
+        text("外氣", x + w / 2, y + 42, 12, palette.ink, 800, "center");
+        text("空調箱", x + w / 2, y + 66, 12, palette.ink, 800, "center");
+        for (let i = 0; i < 3; i++) {
+          line(x + 12, y + 92 + i * 14, x + w - 12, y + 92 + i * 14, "rgba(40,84,102,.45)", 2);
+        }
+      }
+
+      function drawStatusMatrix(x, y, w, h, title, active, alarm) {
+        roundedRect(x, y, w, h, 5);
+        ctx.fillStyle = "rgba(43, 64, 69, .78)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(255,255,255,.24)";
+        ctx.stroke();
+        text(title, x + w / 2, y + 18, 12, "#edf7f7", 700, "center");
+        ["設備啟停", "設備狀態", "設備過載"].forEach((row, r) => {
+          text(row, x + 10, y + 42 + r * 20, 10, "#d7ebeb", 600);
+          for (let c = 0; c < 2; c++) {
+            const ok = c < active && !(alarm && r === 2);
+            drawLed(x + w - 42 + c * 20, y + 38 + r * 20, 6, alarm && r === 2 ? palette.alert : ok ? palette.ok : "#5365ce", alarm && r === 2);
+          }
+        });
+      }
+
+      function drawLoadBox(x, y, w, h) {
+        roundedRect(x, y, w, h, 5);
+        ctx.fillStyle = "rgba(255,255,255,.48)";
+        ctx.fill();
+        ctx.strokeStyle = palette.line;
+        ctx.stroke();
+        text("現場", x + w / 2, y + 28, 12, palette.ink, 700, "center");
+        text("空調負載", x + w / 2, y + 50, 12, palette.ink, 700, "center");
+      }
+
+      function tempTag(x, y, label, color) {
+        const tagW = Math.max(150, String(label).length * 18 + 32);
+        roundedRect(x, y, tagW, 42, 6);
+        ctx.fillStyle = "rgba(255,255,255,.74)";
+        ctx.fill();
+        ctx.strokeStyle = color;
+        ctx.stroke();
+        mono(label, x + tagW / 2, y + 29, 9, palette.ink, "center");
+      }
+
+      function drawRightPanel(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "KPI 展示與現場調整");
+        const pad = 18;
+        const gx = r.x + pad;
+        const gy = r.y + 58;
+        const gW = (r.w - pad * 2 - 12) / 2;
+        gauge(gx, gy, gW, 112, "系統 COP", rec.cop, 2.8, 5.2, "");
+        gauge(gx + gW + 12, gy, gW, 112, "系統效率", rec.kwrt, .65, 1.15, "kW/RT", true);
+        gauge(gx, gy + 126, r.w - pad * 2, 100, "冷凍噸負載", rec.loadPct, 0, 110, "%");
+
+        const boxY = gy + 242;
+        text("風扇馬達選擇", gx, boxY, 14, palette.ink, 800);
+        drawMotorDropdown(gx, boxY + 14, r.w - pad * 2, 34, rec);
+        state.motorMenuRect = { x: gx, y: boxY + 48, w: r.w - pad * 2 };
+        const pfY = boxY + 66;
+        metric(gx, pfY, "選取馬達", state.selectedMotor, palette.ink);
+        metric(gx, pfY + 28, "額定 / 最高實測", `${fmt(rec.motorRatedKw, 1)} kW @ ${fmt(rec.motorRatedHz, 0)} Hz / ${fmt(rec.motorMaxObservedKw, 2)} kW`, palette.ink);
+        metric(gx, pfY + 56, "頻率 / 電流", `${fmt(rec.hz, 1)} Hz / ${fmt(rec.motorCurrent, 1)} A`, palette.ink);
+        metric(gx, pfY + 84, "單機耗電 / PF", `${fmt(rec.motorKw, 2)} kW / ${fmt(rec.pf, 2)}`, rec.motorFault ? palette.alert : palette.sageDark);
+
+        let y = pfY + 122;
+        sliders.forEach(s => {
+          drawSlider(gx, y, r.w - pad * 2, s, state[s.key]);
+          y += 62;
+        });
+
+        const noteY = y + 8;
+        roundedRect(gx, noteY, r.w - pad * 2, 84, 7);
+        ctx.fillStyle = "rgba(255,255,255,.32)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(58,111,124,.23)";
+        ctx.stroke();
+        text("控制策略", gx + 12, noteY + 24, 13, palette.ink, 800);
+        text("目標 = 冰機耗電 + 水塔風扇耗電 + 冷卻水泵耗電最小", gx + 12, noteY + 46, 11, palette.inkSoft, 600);
+        text("黃金區採總耗電最低與邊際耗能平衡，不用絕對 kW 相等判斷。", gx + 12, noteY + 66, 11, palette.inkSoft, 600);
+        if (state.motorMenuOpen) drawMotorMenuOverlayV3(state.motorMenuRect.x, state.motorMenuRect.y, state.motorMenuRect.w);
+      }
+
+      function drawRightPanelV3(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "KPI 展示與 AI 預測性檢修");
+        const pad = 26;
+        const gx = r.x + pad;
+        const gy = r.y + 72;
+        const innerW = r.w - pad * 2;
+        const gW = (innerW - 18) / 2;
+
+        gauge(gx, gy, gW, 134, "系統 COP", rec.cop, 2.8, 5.2, "");
+        gauge(gx + gW + 18, gy, gW, 134, "系統效率", rec.kwrt, .65, 1.15, "kW/RT", true);
+        gauge(gx, gy + 156, innerW, 122, "冰機負載率", rec.loadPct, 0, 110, "%");
+
+        const fddY = gy + 312;
+        roundedRect(gx, fddY, innerW, 186, 9);
+        ctx.fillStyle = rec.alarm ? "rgba(216,78,112,.14)" : "rgba(255,255,255,.30)";
+        ctx.fill();
+        ctx.strokeStyle = rec.alarm ? "rgba(216,78,112,.48)" : "rgba(215,181,255,.32)";
+        ctx.stroke();
+        text("風扇馬達 FDD / 預測性檢修", gx + 16, fddY + 34, 13, palette.ink, 900);
+        drawLed(gx + innerW - 24, fddY + 28, 8, rec.motorFault ? palette.alert : rec.predictiveWarning ? palette.amber : palette.ok, rec.alarm);
+        metric(gx + 16, fddY + 68, "選取馬達", `${state.selectedMotor}｜${rec.diagnosis.label}`, rec.alarm ? palette.alert : palette.sageDark);
+        metric(gx + 16, fddY + 102, "頻率 / 電流 / 功率", `${fmt(rec.hz, 1)} Hz / ${fmt(rec.motorCurrent, 1)} A / ${fmt(rec.observedMotorKw, 2)} kW`, palette.ink);
+        metric(gx + 16, fddY + 136, "健康參考", `${fmt(rec.diagnosis.thresholds.healthyMinA, 1)}-${fmt(rec.diagnosis.thresholds.healthyMaxA, 1)} A，${fmt(rec.diagnosis.thresholds.healthyKw, 2)} kW`, palette.inkSoft);
+        metric(gx + 16, fddY + 170, "AI 動作", rec.aiAction, rec.alarm ? palette.alert : palette.ink);
+
+        const boxY = fddY + 230;
+        text("故障模擬與控制調整", gx, boxY, 15, palette.ink, 900);
+        drawMotorDropdownV3(gx, boxY + 20, innerW, 48, rec);
+        state.motorMenuRect = { x: gx, y: boxY + 72, w: innerW };
+
+        const resetY = boxY + 88;
+        hit("button", gx, resetY, innerW, 44, { action: "resetMotor" });
+        roundedRect(gx, resetY, innerW, 44, 8);
+        ctx.fillStyle = "rgba(255,255,255,.30)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(215,181,255,.32)";
+        ctx.stroke();
+        text(`重置 ${state.selectedMotor} 模擬值`, gx + innerW / 2, resetY + 29, 12, palette.ink, 900, "center");
+
+        let y = resetY + 82;
+        sliders.forEach(s => {
+          drawSlider(gx, y, innerW, s, sliderValue(s, rec));
+          y += 82;
+        });
+
+        const noteY = y + 18;
+        roundedRect(gx, noteY, innerW, 170, 9);
+        ctx.fillStyle = "rgba(255,255,255,.30)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(215,181,255,.28)";
+        ctx.stroke();
+        text("控制策略", gx + 16, noteY + 34, 13, palette.ink, 900);
+        fitText("1 台風扇故障：優先停故障馬達並啟動備援風扇補償。", gx + 16, noteY + 68, innerW - 32, 10, palette.inkSoft, 850);
+        fitText("2-3 台風扇不可用：才限制冰機負載，避免壓縮機耗電大幅上升。", gx + 16, noteY + 100, innerW - 32, 10, palette.inkSoft, 850);
+        fitText("皮帶斷裂可能不跳傳統警報；AI 以電流/功率異常判斷空載耗電。", gx + 16, noteY + 132, innerW - 32, 10, palette.inkSoft, 850);
+        if (state.motorMenuOpen) drawMotorMenuOverlay(state.motorMenuRect.x, state.motorMenuRect.y, state.motorMenuRect.w);
+      }
+
+      function drawRightPanelV2(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "KPI 展示與現場調整");
+        const pad = 22;
+        const gx = r.x + pad;
+        const gy = r.y + 62;
+        const innerW = r.w - pad * 2;
+        const gW = (innerW - 14) / 2;
+        gauge(gx, gy, gW, 112, "系統 COP", rec.cop, 2.8, 5.2, "");
+        gauge(gx + gW + 14, gy, gW, 112, "系統效率", rec.kwrt, .65, 1.15, "kW/RT", true);
+        gauge(gx, gy + 128, innerW, 104, "冷凍噸負載", rec.loadPct, 0, 110, "%");
+
+        const boxY = gy + 252;
+        text("風扇馬達選擇", gx, boxY, 15, palette.ink, 850);
+        drawMotorDropdown(gx, boxY + 16, innerW, 38, rec);
+        state.motorMenuRect = { x: gx, y: boxY + 56, w: innerW };
+
+        const pfY = boxY + 78;
+        metric(gx, pfY, "選取馬達", state.selectedMotor, palette.ink);
+        metric(gx, pfY + 30, "額定 / 最高實測", `${fmt(rec.motorRatedKw, 1)} kW @ ${fmt(rec.motorRatedHz, 0)} Hz / ${fmt(rec.motorMaxObservedKw, 2)} kW`, palette.ink);
+        metric(gx, pfY + 60, "頻率 / 電流", `${fmt(rec.hz, 1)} Hz / ${fmt(rec.motorCurrent, 1)} A`, palette.ink);
+        metric(gx, pfY + 90, "單機耗電 / PF", `${fmt(rec.motorKw, 2)} kW / ${fmt(rec.pf, 2)}`, rec.motorFault ? palette.alert : palette.sageDark);
+
+        const resetY = pfY + 112;
+        hit("button", gx, resetY, innerW, 34, { action: "resetMotor" });
+        roundedRect(gx, resetY, innerW, 34, 7);
+        ctx.fillStyle = "rgba(255,255,255,.30)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(58,111,124,.28)";
+        ctx.stroke();
+        text(`復歸 ${state.selectedMotor} 監控值`, gx + innerW / 2, resetY + 22, 13, palette.ink, 850, "center");
+
+        let y = resetY + 64;
+        sliders.forEach(s => {
+          drawSlider(gx, y, innerW, s, sliderValue(s, rec));
+          y += 64;
+        });
+
+        const noteY = y + 10;
+        roundedRect(gx, noteY, innerW, 92, 7);
+        ctx.fillStyle = "rgba(255,255,255,.32)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(58,111,124,.23)";
+        ctx.stroke();
+        text("控制策略", gx + 12, noteY + 25, 13, palette.ink, 850);
+        text("目標 = 冰機耗電 + 水塔風扇耗電 + 冷卻水泵耗電最小", gx + 12, noteY + 49, 11, palette.inkSoft, 700);
+        text("調整負載、Approach 或馬達異常時，相關 kW、COP、壓力與曲線會連動。", gx + 12, noteY + 70, 11, palette.inkSoft, 700);
+        if (state.motorMenuOpen) drawMotorMenuOverlay(state.motorMenuRect.x, state.motorMenuRect.y, state.motorMenuRect.w);
+      }
+
+      function sliderValue(s, rec) {
+        if (s.key === "motorHz") return rec.hz;
+        if (s.key === "motorCurrent") return rec.motorCurrent;
+        return state[s.key];
+      }
+
+      function gauge(x, y, w, h, label, value, min, max, unit, inverse = false) {
+        roundedRect(x, y, w, h, 7);
+        ctx.fillStyle = "rgba(255,255,255,.28)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(58,111,124,.20)";
+        ctx.stroke();
+        const cx = x + w / 2;
+        const cy = y + h * .63;
+        const radius = Math.min(w * .36, h * .42);
+        const start = Math.PI * .86;
+        const end = Math.PI * 2.14;
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, start, end);
+        ctx.strokeStyle = "rgba(78,116,128,.18)";
+        ctx.lineWidth = 10;
+        ctx.stroke();
+        const t = clamp((value - min) / (max - min), 0, 1);
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, start, lerp(start, end, t));
+        ctx.strokeStyle = inverse ? palette.sage : palette.tiffany;
+        ctx.lineWidth = 10;
+        ctx.stroke();
+        text(label, x + 12, y + 23, 12, palette.inkSoft, 700);
+        text(`${fmt(value, unit === "%" ? 0 : 2)}${unit ? ` ${unit}` : ""}`, cx, y + h - 18, 19, palette.ink, 800, "center");
+      }
+
+      function metric(x, y, label, value, color) {
+        fitText(label, x, y, 150, 10, palette.inkSoft, 800);
+        fitText(value, x + 168, y, 300, 10, color, 850);
+      }
+
+      function drawMotorDropdown(x, y, w, h, rec) {
+        const spec = fanSpecById(state.selectedMotor);
+        hit("dropdown", x, y, w, h, { action: "toggleMotorMenu" });
+        roundedRect(x, y, w, h, 6);
+        ctx.fillStyle = "#eefbfa";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(58,111,124,.36)";
+        ctx.stroke();
+        drawLed(x + 16, y + h / 2, 5, rec.motorFault ? palette.alert : palette.ok, rec.motorFault);
+        text(`${state.selectedMotor} · ${fmt(spec.ratedKw, 1)} kW · ${rec.motorFault ? "異常模擬" : "正常"}`, x + 30, y + 22, 13, palette.ink, 700);
+        text("▾", x + w - 18, y + 22, 13, palette.ink, 700, "center");
+      }
+
+      function drawMotorDropdownV3(x, y, w, h, rec) {
+        const spec = fanSpecById(state.selectedMotor);
+        hit("dropdown", x, y, w, h, { action: "toggleMotorMenu" });
+        roundedRect(x, y, w, h, 8);
+        const grad = ctx.createLinearGradient(x, y, x + w, y + h);
+        grad.addColorStop(0, "rgba(255,255,255,.78)");
+        grad.addColorStop(1, rec.alarm ? "rgba(216,78,112,.14)" : "rgba(215,181,255,.18)");
+        ctx.fillStyle = grad;
+        ctx.fill();
+        ctx.strokeStyle = rec.alarm ? "rgba(216,78,112,.56)" : "rgba(215,181,255,.42)";
+        ctx.stroke();
+        drawLed(x + 20, y + h / 2, 7, rec.motorFault ? palette.alert : rec.predictiveWarning ? palette.amber : palette.ok, rec.alarm);
+        fitText(`${state.selectedMotor} | ${fmt(spec.ratedKw, 1)} kW | ${rec.diagnosis.label}`, x + 42, y + h / 2 + 8, w - 82, 11, palette.ink, 900);
+        text("▼", x + w - 28, y + h / 2 + 8, 10, palette.ink, 900);
+      }
+
+      function drawMotorMenuOverlayV3(x, y, w) {
+        motors.forEach((m, i) => {
+          const itemSpec = fanSpecById(m);
+          const oy = y + i * 44;
+          hit("motorOption", x, oy, w, 44, { motor: m });
+          roundedRect(x, oy, w, 44, 6);
+          ctx.fillStyle = m === state.selectedMotor ? "rgba(215,181,255,.76)" : "rgba(248,241,251,.94)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(102,50,124,.42)";
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          drawLed(x + 18, oy + 22, 6, selectedMotorIsActive(m, state.idx) ? palette.ok : palette.standby);
+          fitText(`${m} | ${fmt(itemSpec.ratedKw, 1)} kW @ ${fmt(itemSpec.ratedHz, 0)} Hz`, x + 38, oy + 29, w - 54, 10, palette.ink, 850);
+        });
+      }
+
+      function drawMotorMenuOverlay(x, y, w) {
+        motors.forEach((m, i) => {
+          const itemSpec = fanSpecById(m);
+          const oy = y + i * 30;
+          hit("motorOption", x, oy, w, 30, { motor: m });
+          roundedRect(x, oy, w, 30, 4);
+          ctx.fillStyle = m === state.selectedMotor ? "#b7ebe8" : "#eefbfa";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(58,111,124,.52)";
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+          drawLed(x + 16, oy + 15, 5, selectedMotorIsActive(m, state.idx) ? palette.ok : palette.standby);
+          text(`${m} · ${fmt(itemSpec.ratedKw, 1)} kW @ ${fmt(itemSpec.ratedHz, 0)} Hz`, x + 30, oy + 20, 12, palette.ink, 800);
+        });
+      }
+
+      function drawSlider(x, y, w, s, value) {
+        fitText(s.label, x, y, w - 120, 10, palette.inkSoft, 850);
+        fitText(`${fmt(value, s.step < 1 ? 1 : 0)} ${s.unit}`, x + w, y, 110, 10, palette.ink, 900, "right");
+        const trackY = y + 30;
+        const trackX = x;
+        const trackW = w;
+        line(trackX, trackY, trackX + trackW, trackY, "rgba(58,111,124,.28)", 6);
+        const t = clamp((value - s.min) / (s.max - s.min), 0, 1);
+        line(trackX, trackY, trackX + trackW * t, trackY, palette.tiffany, 6);
+        const kx = trackX + trackW * t;
+        ctx.beginPath();
+        ctx.arc(kx, trackY, 9, 0, Math.PI * 2);
+        ctx.fillStyle = "#f4fbfb";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(58,111,124,.55)";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        hit("slider", trackX - 6, trackY - 15, trackW + 12, 30, { slider: s, x: trackX, w: trackW });
+      }
+
+      function drawTrendChart(r, title, series, xLabel, yLabel, rec) {
+        panel(r.x, r.y, r.w, r.h, title);
+        const plot = { x: r.x + 54, y: r.y + 50, w: r.w - 78, h: r.h - 92 };
+        const points = 60;
+        const start = rec.idx - points + 1;
+        const rows = [];
+        for (let i = 0; i < points; i++) {
+          const idx = (start + i + day.time.length) % day.time.length;
+          rows.push(deriveRecord(idx));
+        }
+        const allValues = [];
+        series.forEach(s => rows.forEach(row => allValues.push(row[s.key])));
+        let min = Math.min(...allValues);
+        let max = Math.max(...allValues);
+        if (Math.abs(max - min) < 1) {
+          max += .5;
+          min -= .5;
+        }
+        const pad = (max - min) * .12;
+        min -= pad;
+        max += pad;
+        axes(plot, xLabel, yLabel, min, max, rows[0].time, rows[rows.length - 1].time);
+
+        series.forEach(s => {
+          const pts = rows.map((row, i) => ({
+            x: plot.x + plot.w * i / (rows.length - 1),
+            y: plot.y + plot.h - (row[s.key] - min) / (max - min) * plot.h,
+            value: row[s.key],
+            label: `${title}\n${row.time}\n${s.label}: ${fmt(row[s.key], s.digits)} ${s.unit}`,
+            color: s.color
+          }));
+          drawPolyline(pts, s.color, 2.2);
+          pts.forEach((p, i) => {
+            if (i % 8 === 0 || i === pts.length - 1) {
+              ctx.beginPath();
+              ctx.arc(p.x, p.y, 2.8, 0, Math.PI * 2);
+              ctx.fillStyle = s.color;
+              ctx.fill();
+            }
+            state.hitRegions.push({ type: "point", x: p.x, y: p.y, r: 9, label: p.label });
+          });
+        });
+
+        legend(r.x + 18, r.y + r.h - 22, series.map(s => [s.label, s.color]));
+      }
+
+      function drawGoldenCurve(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "最佳節能抓取黃金操作區");
+        const plot = { x: r.x + 58, y: r.y + 50, w: r.w - 84, h: r.h - 92 };
+        const curves = buildGoldenCurves(rec);
+        const values = curves.flatMap(p => [p.chiller, p.fan, p.total]);
+        const min = Math.min(...values) - .03;
+        const max = Math.max(...values) + .04;
+        axes(plot, "冷卻水入冰機溫度 ECWT (°C)", "系統效率 / 分項 kW/RT", min, max, "22°C", "34°C");
+
+        const toX = x => plot.x + (x - 22) / 12 * plot.w;
+        const toY = y => plot.y + plot.h - (y - min) / (max - min) * plot.h;
+        drawGoldenMarkerLegend(r.x + r.w - 330, r.y + 24);
+        const chPts = curves.map(p => ({ x: toX(p.ecwt), y: toY(p.chiller), label: `冰機耗能曲線\nECWT ${fmt(p.ecwt, 1)} °C\n冰機 ${fmt(p.chiller, 3)} kW/RT` }));
+        const fanPts = curves.map(p => ({ x: toX(p.ecwt), y: toY(p.fan), label: `水塔風扇耗能曲線\nECWT ${fmt(p.ecwt, 1)} °C\n風扇 ${fmt(p.fan, 3)} kW/RT` }));
+        const totalPts = curves.map(p => ({ x: toX(p.ecwt), y: toY(p.total), label: `系統總耗能曲線\nECWT ${fmt(p.ecwt, 1)} °C\n總效率 ${fmt(p.total, 3)} kW/RT` }));
+
+        drawPolyline(chPts, palette.sageDark, 2.4, [7, 5]);
+        drawPolyline(fanPts, palette.blue, 2.4, [5, 5]);
+        drawPolyline(totalPts, palette.tiffany, 3);
+
+        const best = curves.reduce((a, b) => a.total < b.total ? a : b);
+        const bx = toX(best.ecwt);
+        const by = toY(best.total);
+        ctx.save();
+        ctx.strokeStyle = "rgba(140,174,152,.72)";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 5]);
+        ctx.beginPath();
+        ctx.ellipse(bx, by, 42, 24, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+        text("黃金操作區", bx + 28, by - 22, 12, palette.sageDark, 800);
+        drawMarker(bx, by, palette.gray, `灰色球：黃金操作點\nECWT ${fmt(best.ecwt, 1)} °C\n總效率 ${fmt(best.total, 3)} kW/RT`);
+
+        const cur = nearestCurve(curves, rec.ecwt);
+        drawMarker(toX(rec.ecwt), toY(cur.total), palette.alert, `紅色球：目前 ECWT\n${fmt(rec.ecwt, 1)} °C\n目前 ${fmt(rec.kwrt, 3)} kW/RT`);
+        drawMarker(toX(rec.goldenEcwt), toY(nearestCurve(curves, rec.goldenEcwt).total), palette.warm, `黃色球：AI 建議 ECWT\n${fmt(rec.goldenEcwt, 1)} °C`);
+
+        totalPts.concat(chPts, fanPts).forEach(p => state.hitRegions.push({ type: "point", x: p.x, y: p.y, r: 8, label: p.label }));
+        legend(r.x + 18, r.y + r.h - 22, [
+          ["系統總耗能", palette.tiffany],
+          ["冰機耗能", palette.sageDark],
+          ["水塔風扇", palette.blue]
+        ]);
+      }
+
+      function buildGoldenCurves(rec) {
+        // 三曲線不是拿兩條 kW 線硬找交點，而是把冰機、水塔風扇與泵浦換算到同一負載基準下，尋找總 kW/RT 最小的 ECWT。
+        const load = Math.max(1, rec.loadRt);
+        const baseChiller = rec.chillerKw / load;
+        const baseFan = rec.fanKw / load;
+        const pump = rec.pumpKw / load;
+        const g = rec.goldenEcwt;
+        const rows = [];
+        for (let x = 22; x <= 34.01; x += .25) {
+          const dx = x - g;
+          const chiller = clamp(baseChiller + .018 * dx + .003 * dx * dx, .28, 1.1);
+          const fan = clamp(baseFan - .018 * dx + .004 * dx * dx, .015, .45);
+          rows.push({ ecwt: x, chiller, fan, pump, total: chiller + fan + pump });
+        }
+        return rows;
+      }
+
+      function nearestCurve(rows, ecwt) {
+        return rows.reduce((a, b) => Math.abs(a.ecwt - ecwt) < Math.abs(b.ecwt - ecwt) ? a : b);
+      }
+
+      function drawGoldenMarkerLegend(x, y) {
+        const items = [
+          ["灰色球", "黃金操作點", palette.gray],
+          ["黃色球", "AI建議ECWT", palette.warm],
+          ["紅色球", "目前ECWT", palette.alert]
+        ];
+        let dx = 0;
+        items.forEach(([name, label, color]) => {
+          ctx.beginPath();
+          ctx.arc(x + dx + 6, y - 3, 5, 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.fill();
+          text(`${name}:${label}`, x + dx + 16, y + 1, 10, palette.inkSoft, 700);
+          dx += 104;
+        });
+      }
+
+      function drawGoldenMarkerLegend(x, y) {
+        const items = [
+          ["灰色球：黃金操作點", palette.gray],
+          ["黃色球：AI建議ECWT", palette.warm],
+          ["紅色球：目前ECWT", palette.alert]
+        ];
+        let dx = 0;
+        items.forEach(([label, color]) => {
+          ctx.beginPath();
+          ctx.arc(x + dx + 6, y - 3, 5, 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.fill();
+          text(label, x + dx + 16, y + 1, 10, palette.inkSoft, 800);
+          dx += 122;
+        });
+      }
+
+      function drawAiPanelV2(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "節能比較面板 · 傳統控制系統 vs AI強化學習控制系統");
+        const trad = comparison.traditionalAvgKw || rec.totalKw * 1.03;
+        const ai = comparison.aiAvgKw || rec.totalKw * .97;
+        const saving = Math.max(0, trad - ai);
+        const savingRate = saving / Math.max(1, trad) * 100;
+        const annualKwh = saving * 8760;
+        const money = annualKwh * 4.1;
+        const co2 = annualKwh * .494;
+        const items = [
+          ["傳統平均", `${fmt(trad, 1)} kW`, palette.gray],
+          ["AI 平均", `${fmt(ai, 1)} kW`, palette.tiffany],
+          ["節能率", `${fmt(savingRate, 2)} %`, palette.sageDark],
+          ["節省電量", `${fmt(annualKwh, 0)} kWh/年`, palette.sageDark],
+          ["省下金額", `NT$ ${fmt(money, 0)}/年`, palette.ink],
+          ["減碳量", `${fmt(co2, 0)} kg CO₂/年`, palette.sageDark]
+        ];
+        const x = r.x + 18;
+        const y = r.y + 54;
+        const boxW = (r.w - 36 - 5 * 12) / 6;
+        items.forEach((it, i) => {
+          const bx = x + i * (boxW + 12);
+          roundedRect(bx, y, boxW, 58, 6);
+          ctx.fillStyle = "rgba(255,255,255,.32)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(58,111,124,.18)";
+          ctx.stroke();
+          text(it[0], bx + 10, y + 22, 11, palette.inkSoft, 800);
+          text(it[1], bx + 10, y + 45, 13, it[2], 850);
+        });
+        const chart = { x, y: y + 82, w: r.w - 36, h: r.h - 108 };
+        drawMiniSavingChart(chart);
+      }
+
+      function drawAiPanel(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "節能比較面板 · 傳統控制系統 vs AI強化學習控制系統");
+        const trad = comparison.traditionalAvgKw || rec.totalKw * 1.03;
+        const ai = comparison.aiAvgKw || rec.totalKw * .97;
+        const saving = Math.max(0, trad - ai);
+        const savingRate = saving / Math.max(1, trad) * 100;
+        const annualKwh = saving * 8760;
+        const money = annualKwh * 4.1;
+        const co2 = annualKwh * .494;
+        const items = [
+          ["傳統平均", `${fmt(trad, 1)} kW`, palette.gray],
+          ["AI 平均", `${fmt(ai, 1)} kW`, palette.tiffany],
+          ["節能率", `${fmt(savingRate, 2)} %`, palette.sageDark],
+          ["節省電量", `${fmt(annualKwh, 0)} kWh/年`, palette.sageDark],
+          ["省下金額", `NT$ ${fmt(money, 0)}/年`, palette.ink],
+          ["減碳量", `${fmt(co2, 0)} kg CO₂/年`, palette.sageDark]
+        ];
+        const x = r.x + 18;
+        const y = r.y + 52;
+        const boxW = (r.w - 36 - 5 * 10) / 6;
+        items.forEach((it, i) => {
+          const bx = x + i * (boxW + 10);
+          roundedRect(bx, y, boxW, 54, 6);
+          ctx.fillStyle = "rgba(255,255,255,.30)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(58,111,124,.18)";
+          ctx.stroke();
+          text(it[0], bx + 10, y + 20, 11, palette.inkSoft, 700);
+          text(it[1], bx + 10, y + 42, 13, it[2], 800);
+        });
+        const chart = { x: x, y: y + 74, w: r.w - 36, h: r.h - 96 };
+        drawMiniSavingChart(chart);
+      }
+
+      function drawMiniSavingChart(r) {
+        const arr = comparison.daySaving || [];
+        if (!arr.length || r.h < 24) return;
+        const max = Math.max(...arr);
+        const min = Math.min(...arr);
+        roundedRect(r.x, r.y, r.w, r.h, 5);
+        ctx.fillStyle = "rgba(255,255,255,.18)";
+        ctx.fill();
+        const pts = arr.map((v, i) => ({
+          x: r.x + r.w * i / (arr.length - 1),
+          y: r.y + r.h - (v - min) / Math.max(.001, max - min) * r.h
+        }));
+        drawPolyline(pts, palette.sageDark, 2);
+        text("累積節能曲線：日內平均節省 kW 變化", r.x + 8, r.y + 18, 11, palette.inkSoft, 600);
+      }
+
+      function axes(plot, xLabel, yLabel, min, max, leftLabel, rightLabel) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(58,111,124,.22)";
+        ctx.lineWidth = 1;
+        for (let i = 0; i <= 4; i++) {
+          const y = plot.y + plot.h * i / 4;
+          line(plot.x, y, plot.x + plot.w, y, "rgba(58,111,124,.12)", 1);
+          text(fmt(max - (max - min) * i / 4, 2), plot.x - 8, y + 4, 10, palette.inkSoft, 500, "right");
+        }
+        line(plot.x, plot.y, plot.x, plot.y + plot.h, "rgba(58,111,124,.36)", 1.2);
+        line(plot.x, plot.y + plot.h, plot.x + plot.w, plot.y + plot.h, "rgba(58,111,124,.36)", 1.2);
+        text(leftLabel, plot.x, plot.y + plot.h + 20, 10, palette.inkSoft, 600);
+        text(rightLabel, plot.x + plot.w, plot.y + plot.h + 20, 10, palette.inkSoft, 600, "right");
+        text(xLabel, plot.x + plot.w / 2, plot.y + plot.h + 36, 11, palette.ink, 700, "center");
+        ctx.translate(plot.x - 42, plot.y + plot.h / 2);
+        ctx.rotate(-Math.PI / 2);
+        text(yLabel, 0, 0, 11, palette.ink, 700, "center");
+        ctx.restore();
+      }
+
+      function drawPolyline(pts, color, width = 2, dash = null) {
+        if (!pts.length) return;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        if (dash) ctx.setLineDash(dash);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawMarker(x, y, color, label) {
+        ctx.beginPath();
+        ctx.arc(x, y, 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.strokeStyle = "#f3fbfb";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        state.hitRegions.push({ type: "point", x, y, r: 12, label });
+      }
+
+      function legend(x, y, entries) {
+        let offset = 0;
+        entries.forEach(([label, color]) => {
+          line(x + offset, y - 4, x + offset + 18, y - 4, color, 3);
+          text(label, x + offset + 24, y, 11, palette.inkSoft, 700);
+          offset += 90 + label.length * 3;
+        });
+      }
+
+      function drawTrendChart(r, title, series, xLabel, yLabel, rec) {
+        panel(r.x, r.y, r.w, r.h, title);
+        const plot = { x: r.x + 86, y: r.y + 78, w: r.w - 126, h: r.h - 154 };
+        if (plot.w <= 40 || plot.h <= 40) return;
+        const points = 72;
+        const start = rec.idx - points + 1;
+        const rows = [];
+        for (let i = 0; i < points; i++) {
+          const idx = (start + i + day.time.length) % day.time.length;
+          rows.push(deriveRecord(idx));
+        }
+        const values = [];
+        series.forEach(s => rows.forEach(row => values.push(row[s.key])));
+        let min = Math.min(...values);
+        let max = Math.max(...values);
+        if (Math.abs(max - min) < 1) {
+          max += .5;
+          min -= .5;
+        }
+        const pad = (max - min) * .14;
+        min -= pad;
+        max += pad;
+
+        axes(plot, xLabel, yLabel, min, max, rows[0].time, rows[rows.length - 1].time);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(plot.x, plot.y, plot.w, plot.h);
+        ctx.clip();
+        series.forEach(s => {
+          const pts = rows.map((row, i) => {
+            const ratio = (row[s.key] - min) / Math.max(.001, max - min);
+            return {
+              x: plot.x + plot.w * i / (rows.length - 1),
+              y: clamp(plot.y + plot.h - ratio * plot.h, plot.y + 2, plot.y + plot.h - 2),
+              value: row[s.key],
+              label: `${title}\n${row.time}\n${s.label}: ${fmt(row[s.key], s.digits)} ${s.unit}`,
+              color: s.color
+            };
+          });
+          drawPolyline(pts, s.color, 2.2);
+          pts.forEach((p, i) => {
+            if (i % 10 === 0 || i === pts.length - 1) {
+              ctx.beginPath();
+              ctx.arc(p.x, p.y, 2.6, 0, Math.PI * 2);
+              ctx.fillStyle = s.color;
+              ctx.fill();
+            }
+            state.hitRegions.push({ type: "point", x: p.x, y: p.y, r: 9, label: p.label });
+          });
+        });
+        ctx.restore();
+        legend(r.x + 34, r.y + r.h - 30, series.map(s => [s.label, s.color]), r.w - 68);
+      }
+
+      function drawGoldenCurve(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "最佳節能抓取黃金操作區");
+        drawGoldenMarkerLegend(r.x + 34, r.y + 62, r.w - 68);
+        const plot = { x: r.x + 92, y: r.y + 96, w: r.w - 134, h: r.h - 172 };
+        if (plot.w <= 40 || plot.h <= 40) return;
+        const curves = buildGoldenCurves(rec);
+        const values = curves.flatMap(p => [p.chiller, p.fan, p.total]);
+        let min = Math.min(...values);
+        let max = Math.max(...values);
+        const range = Math.max(.001, max - min);
+        min -= range * .13;
+        max += range * .13;
+        axes(plot, "冷卻水入水溫度 ECWT (°C)", "系統效率 kW/RT", min, max, "22°C", "34°C");
+
+        const toX = x => plot.x + (x - 22) / 12 * plot.w;
+        const toY = y => clamp(plot.y + plot.h - (y - min) / Math.max(.001, max - min) * plot.h, plot.y + 3, plot.y + plot.h - 3);
+        const chPts = curves.map(p => ({ x: toX(p.ecwt), y: toY(p.chiller), label: `冰機耗能曲線\nECWT ${fmt(p.ecwt, 1)} °C\n冰機 ${fmt(p.chiller, 3)} kW/RT` }));
+        const fanPts = curves.map(p => ({ x: toX(p.ecwt), y: toY(p.fan), label: `冷卻塔風扇曲線\nECWT ${fmt(p.ecwt, 1)} °C\n風扇 ${fmt(p.fan, 3)} kW/RT` }));
+        const totalPts = curves.map(p => ({ x: toX(p.ecwt), y: toY(p.total), label: `系統總耗能曲線\nECWT ${fmt(p.ecwt, 1)} °C\n總耗能 ${fmt(p.total, 3)} kW/RT` }));
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(plot.x, plot.y, plot.w, plot.h);
+        ctx.clip();
+        drawPolyline(chPts, palette.sageDark, 2.4, [7, 5]);
+        drawPolyline(fanPts, palette.blue, 2.4, [5, 5]);
+        drawPolyline(totalPts, palette.tiffany, 3);
+
+        const best = curves.reduce((a, b) => a.total < b.total ? a : b);
+        const bx = toX(best.ecwt);
+        const by = toY(best.total);
+        ctx.strokeStyle = "rgba(140,174,152,.72)";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 5]);
+        ctx.beginPath();
+        ctx.ellipse(bx, by, 48, 26, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        drawMarker(bx, by, palette.gray, `黃金操作點\nECWT ${fmt(best.ecwt, 1)} °C\n總耗能 ${fmt(best.total, 3)} kW/RT`);
+
+        const cur = nearestCurve(curves, rec.ecwt);
+        drawMarker(toX(rec.ecwt), toY(cur.total), palette.alert, `目前 ECWT\n${fmt(rec.ecwt, 1)} °C\n目前 ${fmt(rec.kwrt, 3)} kW/RT`);
+        drawMarker(toX(rec.goldenEcwt), toY(nearestCurve(curves, rec.goldenEcwt).total), palette.warm, `AI 建議 ECWT\n${fmt(rec.goldenEcwt, 1)} °C`);
+        ctx.restore();
+
+        text("黃金操作區", clamp(bx + 34, plot.x + 20, plot.x + plot.w - 120), clamp(by - 22, plot.y + 24, plot.y + plot.h - 10), 12, palette.sageDark, 850);
+        totalPts.concat(chPts, fanPts).forEach(p => state.hitRegions.push({ type: "point", x: p.x, y: p.y, r: 8, label: p.label }));
+        legend(r.x + 34, r.y + r.h - 30, [
+          ["系統總耗能", palette.tiffany],
+          ["冰機耗能", palette.sageDark],
+          ["水塔風扇", palette.blue]
+        ], r.w - 68);
+      }
+
+      function drawGoldenMarkerLegend(x, y, maxWidth = 0) {
+        const items = [
+          ["黃金操作點", palette.gray],
+          ["AI建議ECWT", palette.warm],
+          ["目前ECWT", palette.alert]
+        ];
+        let dx = 0;
+        items.forEach(([label, color]) => {
+          const itemW = 92 + String(label).length * 5;
+          if (maxWidth && dx > 0 && dx + itemW > maxWidth) {
+            dx = 0;
+            y += 18;
+          }
+          ctx.beginPath();
+          ctx.arc(x + dx + 6, y - 3, 5, 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.fill();
+          text(label, x + dx + 16, y + 1, 10, palette.inkSoft, 800);
+          dx += itemW;
+        });
+      }
+
+      function drawAiPanelV2(r, rec) {
+        panel(r.x, r.y, r.w, r.h, "節能比較面板：傳統控制系統 vs AI強化學習控制系統");
+        const trad = comparison.traditionalAvgKw || rec.totalKw * 1.03;
+        const ai = comparison.aiAvgKw || rec.totalKw * .97;
+        const saving = Math.max(0, trad - ai);
+        const savingRate = saving / Math.max(1, trad) * 100;
+        const annualKwh = saving * 8760;
+        const money = annualKwh * 4.1;
+        const co2 = annualKwh * .494;
+        const items = [
+          ["傳統平均", `${fmt(trad, 1)} kW`, palette.gray],
+          ["AI 平均", `${fmt(ai, 1)} kW`, palette.tiffany],
+          ["節能率", `${fmt(savingRate, 2)} %`, palette.sageDark],
+          ["節省電量", `${fmt(annualKwh, 0)} kWh/年`, palette.sageDark],
+          ["省下金額", `NT$ ${fmt(money, 0)}/年`, palette.ink],
+          ["減碳量", `${fmt(co2, 0)} kg CO2/年`, palette.sageDark]
+        ];
+        const pad = 30;
+        const gap = 14;
+        const x = r.x + pad;
+        const y = r.y + 66;
+        const innerW = r.w - pad * 2;
+        const boxW = Math.max(124, (innerW - gap * 5) / 6);
+        items.forEach((it, i) => {
+          const bx = x + i * (boxW + gap);
+          roundedRect(bx, y, boxW, 62, 6);
+          ctx.fillStyle = "rgba(255,255,255,.32)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(58,111,124,.18)";
+          ctx.stroke();
+          fitText(it[0], bx + 12, y + 24, boxW - 24, 11, palette.inkSoft, 850);
+          fitText(it[1], bx + 12, y + 48, boxW - 24, 13, it[2], 900);
+        });
+        const chartY = y + 92;
+        const chart = { x, y: chartY, w: innerW, h: Math.max(150, r.y + r.h - chartY - 34) };
+        drawMiniSavingChart(chart);
+      }
+
+      function drawMiniSavingChart(r) {
+        const arr = comparison.daySaving || [];
+        if (!arr.length || r.w < 120 || r.h < 120) return;
+        roundedRect(r.x, r.y, r.w, r.h, 6);
+        ctx.fillStyle = "rgba(255,255,255,.18)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(58,111,124,.12)";
+        ctx.stroke();
+        fitText("累積節能曲線：日內平均節省 kW 變化", r.x + 18, r.y + 28, r.w - 36, 12, palette.inkSoft, 850);
+
+        const rawMin = Math.min(...arr);
+        const rawMax = Math.max(...arr);
+        const span = Math.max(.001, rawMax - rawMin);
+        const min = rawMin - span * .12;
+        const max = rawMax + span * .12;
+        const plot = { x: r.x + 70, y: r.y + 54, w: r.w - 98, h: r.h - 96 };
+        if (plot.w <= 40 || plot.h <= 40) return;
+
+        for (let i = 0; i <= 3; i++) {
+          const y = plot.y + plot.h * i / 3;
+          line(plot.x, y, plot.x + plot.w, y, "rgba(58,111,124,.12)", 1);
+          text(fmt(max - (max - min) * i / 3, 1), plot.x - 10, y + 4, 9, palette.inkSoft, 700, "right");
+        }
+        line(plot.x, plot.y, plot.x, plot.y + plot.h, "rgba(58,111,124,.26)", 1.1);
+        line(plot.x, plot.y + plot.h, plot.x + plot.w, plot.y + plot.h, "rgba(58,111,124,.26)", 1.1);
+        text(day.time?.[0] || "00:00", plot.x, plot.y + plot.h + 24, 9, palette.inkSoft, 700);
+        text(day.time?.[day.time.length - 1] || "24:00", plot.x + plot.w, plot.y + plot.h + 24, 9, palette.inkSoft, 700, "right");
+
+        const denom = Math.max(1, arr.length - 1);
+        const pts = arr.map((v, i) => {
+          const ratio = (v - min) / Math.max(.001, max - min);
+          return {
+            x: plot.x + plot.w * i / denom,
+            y: clamp(plot.y + plot.h - ratio * plot.h, plot.y + 2, plot.y + plot.h - 2)
+          };
+        });
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(plot.x, plot.y, plot.w, plot.h);
+        ctx.clip();
+        drawPolyline(pts, palette.sageDark, 2.4);
+        ctx.restore();
+      }
+
+      function axes(plot, xLabel, yLabel, min, max, leftLabel, rightLabel) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(58,111,124,.22)";
+        ctx.lineWidth = 1;
+        for (let i = 0; i <= 4; i++) {
+          const y = plot.y + plot.h * i / 4;
+          line(plot.x, y, plot.x + plot.w, y, "rgba(58,111,124,.12)", 1);
+          text(fmt(max - (max - min) * i / 4, 2), plot.x - 12, y + 4, 10, palette.inkSoft, 700, "right");
+        }
+        line(plot.x, plot.y, plot.x, plot.y + plot.h, "rgba(58,111,124,.36)", 1.2);
+        line(plot.x, plot.y + plot.h, plot.x + plot.w, plot.y + plot.h, "rgba(58,111,124,.36)", 1.2);
+        text(leftLabel, plot.x, plot.y + plot.h + 24, 10, palette.inkSoft, 750);
+        text(rightLabel, plot.x + plot.w, plot.y + plot.h + 24, 10, palette.inkSoft, 750, "right");
+        fitText(xLabel, plot.x + plot.w / 2, plot.y + plot.h + 48, plot.w, 11, palette.ink, 850, "center");
+        ctx.translate(plot.x - 58, plot.y + plot.h / 2);
+        ctx.rotate(-Math.PI / 2);
+        fitText(yLabel, 0, 0, plot.h, 11, palette.ink, 850, "center");
+        ctx.restore();
+      }
+
+      function legend(x, y, entries, maxWidth = 0) {
+        let offset = 0;
+        let row = 0;
+        entries.forEach(([label, color]) => {
+          const itemW = 54 + String(label).length * 10;
+          if (maxWidth && offset > 0 && offset + itemW > maxWidth) {
+            offset = 0;
+            row += 18;
+          }
+          line(x + offset, y + row - 4, x + offset + 20, y + row - 4, color, 3);
+          text(label, x + offset + 28, y + row, 11, palette.inkSoft, 800);
+          offset += itemW;
+        });
+      }
+
+      function hit(type, x, y, w, h, payload = {}) {
+        state.hitRegions.push({ type, x, y, w, h, payload });
+      }
+
+      function onMouseMove(e) {
+        const rect = canvas.getBoundingClientRect();
+        state.mouse.x = e.clientX - rect.left;
+        state.mouse.y = e.clientY - rect.top;
+
+        if (state.dragging?.slider) {
+          updateSlider(state.dragging, state.mouse.x);
+        }
+
+        let hover = null;
+        for (let i = state.hitRegions.length - 1; i >= 0; i--) {
+          const h = state.hitRegions[i];
+          if (h.type === "point") {
+            if (Math.hypot(state.mouse.x - h.x, state.mouse.y - h.y) <= h.r) {
+              hover = h;
+              break;
+            }
+          } else if (state.mouse.x >= h.x && state.mouse.x <= h.x + h.w && state.mouse.y >= h.y && state.mouse.y <= h.y + h.h) {
+            hover = h;
+            break;
+          }
+        }
+        state.hover = hover;
+        canvas.style.cursor = hover && ["slider", "button", "dropdown", "motorOption"].includes(hover.type) ? "pointer" : "default";
+        if (hover?.label) {
+          tip.textContent = hover.label;
+          tip.style.left = `${e.clientX}px`;
+          tip.style.top = `${e.clientY}px`;
+          tip.style.opacity = 1;
+        } else {
+          tip.style.opacity = 0;
+        }
+      }
+
+      function onMouseDown() {
+        if (state.hover?.type === "slider") {
+          state.dragging = state.hover.payload;
+          updateSlider(state.dragging, state.mouse.x);
+        }
+      }
+
+      function onClick() {
+        const h = state.hover;
+        if (!h) {
+          state.motorMenuOpen = false;
+          return;
+        }
+        if (h.type === "button" && h.payload.action === "togglePlay") {
+          state.playing = !state.playing;
+        } else if (h.type === "button" && h.payload.action === "resetMotor") {
+          delete state.motorOverrides[state.selectedMotor];
+        } else if (h.type === "dropdown") {
+          state.motorMenuOpen = !state.motorMenuOpen;
+        } else if (h.type === "motorOption") {
+          state.selectedMotor = h.payload.motor;
+          state.motorMenuOpen = false;
+        } else if (h.type !== "slider") {
+          state.motorMenuOpen = false;
+        }
+      }
+
+      function updateSlider(payload, mouseX) {
+        const { slider, x, w } = payload;
+        const t = clamp((mouseX - x) / w, 0, 1);
+        const raw = slider.min + (slider.max - slider.min) * t;
+        const stepped = Math.round(raw / slider.step) * slider.step;
+        const value = clamp(stepped, slider.min, slider.max);
+        if (slider.key === "motorHz" || slider.key === "motorCurrent") {
+          const id = state.selectedMotor;
+          const current = state.motorOverrides[id] || {};
+          state.motorOverrides[id] = {
+            ...current,
+            manualHz: slider.key === "motorHz" ? true : !!current.manualHz,
+            hz: slider.key === "motorHz" ? value : current.hz,
+            manualCurrent: slider.key === "motorCurrent" ? true : !!current.manualCurrent,
+            current: slider.key === "motorCurrent" ? value : current.current
+          };
+          return;
+        }
+        state[slider.key] = value;
+      }
+    })();
+  </script>
+</body>
+</html>
