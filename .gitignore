@@ -1,0 +1,27 @@
+# 開發用檔案，不上傳
+*.jsx
+*.state.json
+export/
+screenshots/
+index-dom.html
+index.html
+styles.css
+app.jsx
+hifi-*.jsx
+hifi-*.css
+impress-*.jsx
+impress-*.css
+scada-app.jsx
+scada-core.jsx
+scada-pid.jsx
+scada-styles.css
+scada-v*.jsx
+impress-v*.jsx
+sketch-primitives.jsx
+tweaks-panel.jsx
+variant-5.jsx
+variants-*.jsx
+design-canvas.jsx
+冰機監控 SCADA v2.html
+冰機監控 印象素版.html
+冰機節能 Dashboard HiFi.html
